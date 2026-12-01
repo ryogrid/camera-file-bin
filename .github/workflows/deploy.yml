@@ -49,7 +49,10 @@ jobs:
           workspaces: src/decoder/grid
 
       - name: Build Grid decoder WASM
-        run: src/decoder/grid/build.sh
+        # Invoked through bash: the repository blob does not carry
+        # the executable bit, so direct execution fails with
+        # "Permission denied".
+        run: bash src/decoder/grid/build.sh
 
       - name: Build
         run: npm run build
