@@ -31,6 +31,26 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # The Grid carrier's decoder is a Rust → WASM module
+      # (enhanche-design/05-implementation-plan.md, risk R1). The
+      # built grid_decoder.wasm is also committed, so this step
+      # normally rebuilds it identically; it exists so a stale
+      # committed artifact can never ship. The toolchain version is
+      # pinned and the crate's target dir is cached.
+      - name: Setup Rust toolchain (Grid decoder WASM)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust build (Grid decoder)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/decoder/grid
+
+      - name: Build Grid decoder WASM
+        run: src/decoder/grid/build.sh
+
       - name: Build
         run: npm run build
         env:
