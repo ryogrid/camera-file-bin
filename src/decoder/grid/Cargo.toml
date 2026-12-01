@@ -1,0 +1,16 @@
+[package]
+name = "grid-decoder"
+version = "0.1.0"
+edition = "2021"
+description = "Grid carrier decoder (enhanche-design 06 §3.5.3) compiled to WebAssembly"
+license = "MIT"
+
+[lib]
+name = "grid_decoder"
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

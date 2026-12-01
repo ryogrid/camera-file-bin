@@ -1,157 +1,890 @@
+/* camera-file-bin — token-driven stylesheet (04-ui-design.md §3).
+ * Dark theme only: the code stage needs a black surround in both
+ * postures, and a single theme removes the old light/dark split.
+ * System font stacks only — no downloads, identical rendering offline. */
+
 :root {
-  font-family: Inter, system-ui, Avenir, Helvetica, Arial, sans-serif;
+  --bg: #0b0e13;
+  --surface: #151a22;
+  --surface-2: #1d242f;
+  --border: #2b3542;
+  --text: #e8edf3;
+  --text-dim: #9aa7b5;
+  --accent: #4da3ff;
+  --accent-ink: #06121f;
+  --ok: #3ecf6f;
+  --warn: #ffb02e;
+  --bad: #ff5d5d;
+  --stage-bg: #000000;
+  --code-tile: #ffffff;
+  --focus-ring: #ffd166;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --radius: 10px;
+  --font: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas,
+    "Liberation Mono", monospace;
+
+  color-scheme: dark;
+  font-family: var(--font);
+  font-size: 14px;
   line-height: 1.5;
-  font-weight: 400;
-
-  color-scheme: light dark;
-  color: rgba(255, 255, 255, 0.87);
-  background-color: #242424;
-
+  color: var(--text);
+  background-color: var(--bg);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
+* {
+  box-sizing: border-box;
+}
+
 body {
   margin: 0;
-  display: flex;
-  place-items: center;
   min-width: 320px;
-  min-height: 100vh;
+  background-color: var(--bg);
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
 }
 
 #root {
-  max-width: 1280px;
-  margin: 0 auto;
-  padding: 2rem;
-  text-align: center;
-  width: 100%;
+  min-height: 100dvh;
 }
 
-button {
-  border-radius: 8px;
-  border: 1px solid transparent;
-  padding: 0.6em 1.2em;
-  font-size: 1em;
-  font-weight: 500;
-  font-family: inherit;
-  background-color: #1a1a1a;
-  cursor: pointer;
-  transition: border-color 0.25s;
-  margin: 0.5em;
+h1,
+h2,
+h3,
+p {
+  margin: 0;
 }
 
-button:hover {
-  border-color: #646cff;
+a {
+  color: var(--accent);
 }
 
-button:focus,
-button:focus-visible {
-  outline: 4px auto -webkit-focus-ring-color;
+/* Visible focus ring on every interactive element (04 §6.3). */
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
-button:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
-.tab-container {
+.mono {
+  font-family: var(--font-mono);
+}
+
+/* ------------------------------------------------------------------ */
+/* App shell                                                           */
+/* ------------------------------------------------------------------ */
+
+.app {
   display: flex;
-  justify-content: center;
-  margin-bottom: 2rem;
+  flex-direction: column;
+  min-height: 100dvh;
+  max-width: 1440px;
+  margin: 0 auto;
 }
 
-.tab-button {
-  padding: 1rem 2rem;
-  font-size: 1.1rem;
-  border-radius: 8px 8px 0 0;
+.app-header {
+  padding: var(--space-3) var(--space-4) 0;
 }
 
-.tab-button.active {
-  background-color: #646cff;
-  border-color: #646cff;
+.header-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
 }
 
-.content-container {
-  min-height: 400px;
-  padding: 2rem;
-  border: 1px solid #646cff;
-  border-radius: 8px;
-  background-color: #1a1a1a;
+.app-title {
+  font-size: 20px;
+  font-weight: 700;
 }
 
-input[type="file"] {
-  margin: 1rem 0;
+.badge {
+  font-size: 12px;
+  color: var(--text-dim);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 10px;
+  background: var(--surface);
 }
 
-.qr-display {
-  margin: 2rem auto;
-  padding: 1rem;
-  background-color: white;
-  display: inline-block;
-  border-radius: 8px;
+.badge-camera {
+  color: var(--accent-ink);
+  background: var(--warn);
+  border-color: transparent;
+  font-weight: 600;
 }
 
-.progress {
-  margin: 1rem 0;
-  font-size: 1.2rem;
+.tablist {
+  display: flex;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  border-bottom: 1px solid var(--border);
 }
 
-.status {
-  margin: 1rem 0;
-  padding: 1rem;
-  border-radius: 8px;
-  background-color: #2a2a2a;
+.tab {
+  min-height: 44px;
+  padding: var(--space-2) var(--space-5);
+  font: inherit;
+  font-weight: 600;
+  color: var(--text-dim);
+  background: none;
+  border: none;
+  border-bottom: 3px solid transparent;
+  cursor: pointer;
 }
 
-.camera-container {
-  margin: 2rem auto;
-  max-width: 600px;
+.tab.active {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+
+.panels {
+  flex: 1;
+  min-height: 0;
   position: relative;
 }
 
-#qr-reader {
-  width: 100%;
-  border-radius: 8px;
-  overflow: hidden;
-}
-
-.scan-success-indicator {
+.panel {
   position: absolute;
-  top: 50%;
+  inset: 0;
+  overflow-y: auto;
+  padding: var(--space-4);
+}
+
+.panel[hidden] {
+  display: none;
+}
+
+.app-footer {
+  padding: var(--space-3) var(--space-4) var(--space-4);
+  color: var(--text-dim);
+  font-size: 12px;
+  border-top: 1px solid var(--border);
+}
+
+/* ------------------------------------------------------------------ */
+/* Panels and cards                                                    */
+/* ------------------------------------------------------------------ */
+
+.panel-heading {
+  font-size: 16px;
+  font-weight: 700;
+  margin-bottom: var(--space-3);
+}
+
+.panel-heading:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.panel-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+  align-items: start;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--space-4);
+}
+
+.card-title {
+  font-size: 14px;
+  font-weight: 700;
+  margin-bottom: var(--space-2);
+}
+
+.summary-table {
+  margin: 0;
+  display: grid;
+  gap: var(--space-1);
+}
+
+.summary-table > div {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.summary-table dt {
+  color: var(--text-dim);
+  flex-shrink: 0;
+}
+
+.summary-table dd {
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------------------------ */
+/* Controls                                                            */
+/* ------------------------------------------------------------------ */
+
+.btn {
+  min-height: 44px;
+  min-width: 44px;
+  padding: var(--space-2) var(--space-4);
+  font: inherit;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+
+.btn:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-ink);
+}
+
+/* The file-picker label wears button styling (its input is hidden). */
+label.btn {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.btn-small {
+  min-height: 32px;
+  padding: var(--space-1) var(--space-3);
+  font-size: 12px;
+}
+
+.btn-stage {
+  background: var(--surface-2);
+}
+
+.button-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+
+.action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.radio-fieldset {
+  border: none;
+  margin: 0 0 var(--space-4);
+  padding: 0;
+  min-width: 0;
+}
+
+.radio-fieldset legend {
+  font-weight: 700;
+  padding: 0;
+  margin-bottom: var(--space-2);
+}
+
+.radio-fieldset:disabled {
+  opacity: 0.55;
+}
+
+.radio-cards {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.radio-card {
+  display: flex;
+  gap: var(--space-3);
+  align-items: flex-start;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--space-3);
+  cursor: pointer;
+}
+
+.radio-card:has(input:checked) {
+  border-color: var(--accent);
+}
+
+.radio-card:has(input:focus-visible) {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.radio-card input {
+  width: 20px;
+  height: 20px;
+  margin: 2px 0 0;
+  flex-shrink: 0;
+  accent-color: var(--accent);
+}
+
+.radio-card-text {
+  display: grid;
+  gap: 2px;
+}
+
+.radio-card-title {
+  font-weight: 700;
+}
+
+.radio-card-trade {
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.hint {
+  color: var(--text-dim);
+  font-size: 12px;
+  margin-top: var(--space-2);
+}
+
+.notice {
+  color: var(--warn);
+  font-size: 12px;
+  margin-top: var(--space-2);
+}
+
+.status-line {
+  min-height: 1.5em;
+  font-weight: 600;
+}
+
+.hint-dismissible {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.progress-track {
+  height: 10px;
+  background: var(--surface-2);
+  border-radius: 999px;
+  overflow: hidden;
+  margin-top: var(--space-3);
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.3s ease;
+}
+
+/* ------------------------------------------------------------------ */
+/* Sender                                                              */
+/* ------------------------------------------------------------------ */
+
+.sender-grid {
+  grid-template-areas:
+    "intake"
+    "summary"
+    "settings"
+    "stage"
+    "controls"
+    "status";
+}
+
+.sender-intake {
+  grid-area: intake;
+}
+
+.sender-summary {
+  grid-area: summary;
+}
+
+.sender-settings {
+  grid-area: settings;
+}
+
+.sender-stage {
+  grid-area: stage;
+}
+
+.sender-controls {
+  grid-area: controls;
+}
+
+.sender-status {
+  grid-area: status;
+}
+
+.drop-zone {
+  border: 2px dashed var(--border);
+  border-radius: var(--radius);
+  padding: var(--space-5) var(--space-4);
+  text-align: center;
+  background: var(--surface);
+}
+
+.drop-zone.over {
+  border-color: var(--accent);
+  background: var(--surface-2);
+}
+
+.drop-zone.disabled {
+  color: var(--text-dim);
+}
+
+.intake-error {
+  color: var(--bad);
+  margin-top: var(--space-2);
+}
+
+.code-stage {
+  background: var(--stage-bg);
+  border-radius: var(--radius);
+  padding: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+/* Stage sizing follows 01 §9.3: R = min(90vw, 90vh), with R = 640 px
+ * where the display area allows and the viewport formula gives less,
+ * and never wider than its container. */
+.code-stage-box {
+  width: min(100%, max(90vmin, 640px));
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+}
+
+.code-stage-canvas {
+  background: var(--code-tile);
+  image-rendering: pixelated;
+  display: block;
+}
+
+.code-stage-bar {
+  display: flex;
+  justify-content: flex-end;
+  width: 100%;
+}
+
+/* Small-module warning (05 R6): sits in the black surround, under the
+ * tile, like the fullscreen bar — never over the code itself. */
+.stage-warning {
+  color: var(--warn);
+  margin: 0;
+  text-align: center;
+}
+
+.frame-readout {
+  margin-top: var(--space-2);
+  font-weight: 600;
+  text-align: center;
+}
+
+/* ------------------------------------------------------------------ */
+/* Receiver                                                            */
+/* ------------------------------------------------------------------ */
+
+.receiver-grid {
+  grid-template-areas:
+    "prompt"
+    "view"
+    "session"
+    "progress"
+    "log";
+}
+
+.receiver-prompt {
+  grid-area: prompt;
+}
+
+.receiver-view {
+  grid-area: view;
+}
+
+.receiver-session {
+  grid-area: session;
+}
+
+.receiver-progress {
+  grid-area: progress;
+}
+
+.receiver-log {
+  grid-area: log;
+}
+
+.prompt-panel {
+  background: var(--surface);
+  border: 1px solid var(--warn);
+  border-left: 4px solid var(--warn);
+  border-radius: var(--radius);
+  padding: var(--space-4);
+}
+
+.prompt-panel h3,
+.error-panel h3,
+.camera-overlay-panel h3 {
+  font-size: 14px;
+  margin-bottom: var(--space-1);
+}
+
+.camera-frame {
+  position: relative;
+  background: var(--stage-bg);
+  border-radius: var(--radius);
+  overflow: hidden;
+  aspect-ratio: 4 / 3;
+  max-height: 65dvh;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.camera-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* Framing guide (04 §3.3): a centred square, 78% of the smaller
+ * viewport dimension, with the surround dimmed by its box-shadow. */
+.framing-guide {
+  position: absolute;
   left: 50%;
+  top: 50%;
   transform: translate(-50%, -50%);
-  background-color: rgba(0, 255, 0, 0.8);
-  color: white;
-  padding: 1rem 2rem;
-  border-radius: 8px;
-  font-size: 1.5rem;
-  font-weight: bold;
+  height: 78%;
+  aspect-ratio: 1;
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.55);
   pointer-events: none;
-  animation: fadeOut 0.3s ease-in-out;
 }
 
-@keyframes fadeOut {
-  0% { opacity: 1; transform: translate(-50%, -50%) scale(1.2); }
-  100% { opacity: 0; transform: translate(-50%, -50%) scale(1); }
+.guide-corner {
+  position: absolute;
+  width: 26%;
+  height: 26%;
+  border: 0 solid var(--accent);
+  transition: border-color 0.15s ease;
 }
 
-@media (prefers-color-scheme: light) {
-  :root {
-    color: #213547;
-    background-color: #ffffff;
+.guide-corner.tl {
+  left: 0;
+  top: 0;
+  border-top-width: 3px;
+  border-left-width: 3px;
+}
+
+.guide-corner.tr {
+  right: 0;
+  top: 0;
+  border-top-width: 3px;
+  border-right-width: 3px;
+}
+
+.guide-corner.bl {
+  left: 0;
+  bottom: 0;
+  border-bottom-width: 3px;
+  border-left-width: 3px;
+}
+
+.guide-corner.br {
+  right: 0;
+  bottom: 0;
+  border-bottom-width: 3px;
+  border-right-width: 3px;
+}
+
+.framing-guide.flash .guide-corner {
+  border-color: var(--ok);
+}
+
+.viewport-chip {
+  position: absolute;
+  left: 50%;
+  bottom: var(--space-3);
+  transform: translateX(-50%);
+  max-width: 90%;
+  text-align: center;
+  color: #ffffff;
+  background: rgba(0, 0, 0, 0.55);
+  border-radius: 999px;
+  padding: var(--space-1) var(--space-3);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
+  pointer-events: none;
+}
+
+.torch-btn {
+  position: absolute;
+  top: var(--space-2);
+  right: var(--space-2);
+  min-height: 44px;
+  min-width: 44px;
+  padding: var(--space-2) var(--space-3);
+  font: inherit;
+  font-weight: 600;
+  color: #ffffff;
+  background: rgba(0, 0, 0, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: var(--radius);
+  cursor: pointer;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
+}
+
+.torch-btn[aria-pressed="true"] {
+  background: var(--warn);
+  color: var(--accent-ink);
+  text-shadow: none;
+}
+
+.camera-placeholder,
+.camera-overlay-panel {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  text-align: center;
+  padding: var(--space-4);
+  background: var(--stage-bg);
+  color: var(--text);
+}
+
+.camera-overlay-panel p {
+  color: var(--text-dim);
+  max-width: 42ch;
+}
+
+.spinner {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 3px solid var(--border);
+  border-top-color: var(--accent);
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
   }
-  
-  button {
-    background-color: #f9f9f9;
+}
+
+.camera-controls {
+  align-items: center;
+}
+
+.camera-select select {
+  min-height: 44px;
+  font: inherit;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--space-2) var(--space-3);
+  max-width: 220px;
+}
+
+.last-frame-chip {
+  margin-top: var(--space-2);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.progress-head {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-weight: 600;
+}
+
+.block-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(26px, 1fr));
+  gap: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+  margin-top: var(--space-3);
+}
+
+.block-cell {
+  aspect-ratio: 1;
+  min-width: 14px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+}
+
+.block-cell.complete {
+  background: var(--ok);
+  border-color: transparent;
+  color: var(--accent-ink);
+}
+
+.block-cell.partial {
+  color: var(--text);
+}
+
+.completion-panel {
+  background: var(--surface);
+  border: 1px solid var(--ok);
+  border-radius: var(--radius);
+  padding: var(--space-4);
+  display: grid;
+  gap: var(--space-2);
+  justify-items: start;
+}
+
+.completion-title {
+  color: var(--ok);
+  font-size: 16px;
+}
+
+.verified-badge {
+  background: var(--ok);
+  color: var(--accent-ink);
+  font-weight: 700;
+  font-size: 12px;
+  border-radius: 999px;
+  padding: 2px 10px;
+}
+
+.error-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--bad);
+  border-radius: var(--radius);
+  padding: var(--space-4);
+}
+
+.error-panel p {
+  color: var(--text-dim);
+  margin-bottom: var(--space-3);
+}
+
+.event-log {
+  list-style: none;
+  margin: 0;
+  padding: var(--space-3);
+  background: var(--surface-2);
+  border-radius: var(--radius);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  display: grid;
+  gap: 2px;
+}
+
+.diagnostics {
+  margin-top: var(--space-3);
+}
+
+.diagnostics summary {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  color: var(--text-dim);
+  font-weight: 600;
+}
+
+/* ------------------------------------------------------------------ */
+/* Postures (04 §2.3)                                                  */
+/* ------------------------------------------------------------------ */
+
+@media (min-width: 1024px) {
+  .sender-grid {
+    grid-template-columns: 3fr 2fr;
+    grid-template-areas:
+      "stage intake"
+      "stage summary"
+      "stage settings"
+      "stage controls"
+      "stage status";
   }
-  
-  .content-container {
-    background-color: #f9f9f9;
+
+  .receiver-grid {
+    grid-template-columns: 3fr 2fr;
+    grid-template-areas:
+      "prompt prompt"
+      "view session"
+      "view progress"
+      "view log";
   }
-  
-  .status {
-    background-color: #e9e9e9;
+
+  .sender-stage,
+  .receiver-view {
+    position: sticky;
+    top: 0;
+  }
+}
+
+@media (max-width: 639px) {
+  .panel {
+    padding: var(--space-3);
+  }
+
+  .action-bar {
+    position: sticky;
+    bottom: 0;
+    background: var(--bg);
+    padding: var(--space-2) 0;
+    z-index: 1;
+  }
+
+  .action-bar .btn {
+    flex: 1 1 auto;
+  }
+
+  .tab {
+    flex: 1;
+  }
+}
+
+/* Reduced motion (04 §6.6): no animated information-bearing content;
+ * transitions and the spinner/guide flash are disabled. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
   }
 }
