@@ -35,6 +35,7 @@ const EC_LEVEL_BY_ROBUSTNESS = {
 class QrCarrierEncoder implements CarrierEncoder {
   readonly id = 'qr';
   readonly displayName = 'QR Code';
+  readonly framesPerShowing = 1 as const;
 
   encode(
     bytes: Uint8Array,

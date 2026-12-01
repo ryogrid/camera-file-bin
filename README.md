@@ -25,6 +25,14 @@ never need a re-send or a back-channel.
   sender also shows M parity chunks computed with a **Cauchy
   Reed–Solomon code over GF(2⁸)**, so any K of the K+M frames of a
   block — data and parity in any mix — reconstruct the block.
+- The sender's loop runs in cycles. Cycle 1 shows each block's data
+  and M parity frames as above; from cycle 2 on it shows **fresh
+  parity only** — new parity indices that keep advancing modulo the
+  block's 256-slot index space — and the order of frames within each
+  block is shuffled per cycle. A block therefore completes from any
+  K distinct frames gathered across *all* cycles, and repeated
+  cycles keep producing new chances to finish a stubborn block
+  instead of re-showing frames the receiver already has.
 - Three speed profiles trade frame size and parity for robustness:
 
   | Profile | Payload / frame | K + M per block | Display rate |
@@ -42,10 +50,26 @@ never need a re-send or a back-channel.
   - **Grid** (experimental) — a custom grid code designed for this
     channel: TypeScript encoder, and a decoder written in Rust and
     compiled to WebAssembly (`src/decoder/grid/`).
+  - **Grid Color** (experimental, sender opt-in) — three Grid
+    symbols multiplexed into the red, green, and blue channels of
+    one displayed tile, so one showing can carry three frames.
+    Sizes N = 72/88 only (Reliable and Balanced); it cannot be
+    combined with the Fast profile. META showings stay monochrome
+    single symbols. Colour conditions decide whether it helps:
+    night-shift / blue-light filters or tinted lighting can make it
+    *slower* than plain Grid. It is validated by simulation and
+    synthetic tests only so far — real-device confirmation is
+    pending.
 - Decoding uses **zxing-wasm** (ZXing-C++) for QR and Aztec, with the
   native `BarcodeDetector` API as a fast path where available. All
   WASM assets are bundled with the app and self-hosted — nothing is
   loaded from a CDN, so the page works fully offline once loaded.
+- The receiver samples the camera at up to 30 captures per second
+  and gives each sender showing up to three decode attempts on
+  materially different captures, so a single blurred frame rarely
+  costs a whole showing. Once a symbol has been located, decoding
+  crops to that region of interest, falling back to a full-frame
+  attempt when the crop misses.
 
 Files up to 64 MiB are accepted (the whole file is held in memory on
 both sides).

@@ -50,11 +50,11 @@ the specification; the code follows them module for module.
 
 | Area | Contents |
 |---|---|
-| `src/protocol/` | Wire format (`01`): frame envelope + META/DATA/PARITY bodies, CRC-32, segmentation, the profile table, Cauchy Reed–Solomon over GF(2⁸), SHA-256. |
-| `src/carrier/` | Sender-side encoders behind one registry: `qrCarrier.ts` (`qrcode`, byte mode), `aztecCarrier.ts` (zxing-wasm writer, EC level fixed at 23%), `gridCarrier.ts` + `gridCodec.ts` (custom Grid code). |
+| `src/protocol/` | Wire format (`01`): frame envelope + META/DATA/PARITY bodies, CRC-32, segmentation, the profile table, Cauchy Reed–Solomon over GF(2⁸), SHA-256. `rs.ts` exposes `rsParityForIndex` for the extended parity indices (≥ M) that cycles ≥ 2 emit. |
+| `src/carrier/` | Sender-side encoders behind one registry: `qrCarrier.ts` (`qrcode`, byte mode), `aztecCarrier.ts` (zxing-wasm writer, EC level fixed at 23%), `gridCarrier.ts` + `gridCodec.ts` (custom Grid code), `gridColorCarrier.ts` (three Grid symbols composited into one tile's R/G/B channels; N = 72/88 only). |
 | `src/decoder/` | Receiver-side decoders behind one pipeline (`03` §4.3): BarcodeDetector fast path → Grid → zxing-wasm restricted to `[QRCode, Aztec]`; every candidate is arbitrated by the frame CRC-32. |
 | `src/decoder/grid/` | The Grid decoder as a Rust crate (`src/lib.rs`) compiled to `grid_decoder.wasm`; `build.sh` rebuilds it. |
-| `src/engines/` | Framework-free `SenderEngine` / `ReceiverEngine` classes that own all transfer state; the React panels are views over engine snapshots, so switching panels never loses a transfer. |
+| `src/engines/` | Framework-free `SenderEngine` / `ReceiverEngine` classes that own all transfer state; the React panels are views over engine snapshots, so switching panels never loses a transfer. `schedule.ts` computes the per-cycle frame order (fresh parity and the within-block shuffle from cycle 2) and, for Grid Color, tile grouping via `tileAt` / `tileCount`. On the receive side, `prefilter.ts` manages per-showing decode attempts (up to 3 materially different captures per showing) and `cameraController.ts` samples at up to 30/s with ROI cropping after first localization. |
 | `src/components/` | `SenderPanel`, `ReceiverPanel`, `CodeStage`, `BlockGrid`. |
 
 Key invariants (do not "simplify" these away):
@@ -66,9 +66,11 @@ Key invariants (do not "simplify" these away):
   `locateFile` override — never from the library's CDN default
   (`enhanche-design/05-implementation-plan.md`, risk R2). The same
   applies to the Grid decoder's WASM.
-- **Any K of K+M.** A block reconstructs from any K of its K+M
-  frames (Cauchy Reed–Solomon, `01` §6). There is no "all unique
-  shards required" path.
+- **Any K distinct frames.** A block reconstructs from any K
+  distinct frames of that block — data and parity in any mix,
+  including the extended parity indices of cycles ≥ 2 (Cauchy
+  Reed–Solomon, `01` §6). There is no "all unique shards required"
+  path.
 - **Completion means hash-verified.** The receiver exposes a file
   only after all blocks reconstruct and the SHA-256 from META
   matches; saving is an explicit user action.

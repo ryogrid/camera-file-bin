@@ -103,7 +103,8 @@ code in `src/`.
   size scales with the viewport instead of being fixed at 480 px, and
   the error-correction level is chosen per profile instead of always H.
 - **G3 — Real erasure tolerance.** Per-block Reed–Solomon coding: any
-  K of a block's K + M frames reconstruct the block, at parity ratios
+  K of a block's frames reconstruct the block — K data + M parity
+  frames in cycle 1, fresh parity thereafter — at parity ratios
   of 50 / 25 / 12.5 %. Loss tolerance is a property of the code, not of
   duplication, and no chunk is special.
 - **G4 — Integrity.** A CRC-32 on every frame (a bad frame is an
@@ -216,8 +217,16 @@ The full, normative statements are in `01-transfer-format.md`; in brief:
    Balanced — the default (800 B, 25 %, 8 fps), Fast (1200 B,
    12.5 %, 12 fps). For the QR carrier these pair with EC levels
    Q / M / L respectively.
-5. **One-way looping sender.** Blocks in order, DATA then PARITY
-   within a block, cycle repeats until the user stops; completion
+5. **One-way looping sender.** Cycle 1 shows every block's DATA then
+   PARITY frames, in block order (with the within-block order
+   permutable per cycle, as insurance against position-correlated
+   loss such as a fixed glare spot). From cycle 2 on, the sender
+   shows no DATA: each block gets the same number of showings as in
+   cycle 1, all of them **fresh parity** with continuing indices —
+   every captured showing in later cycles is new coding output, so a
+   receiver that is a few frames short of several blocks finishes on
+   whatever it happens to capture, instead of re-photographing frames
+   it already holds. Cycles repeat until the user stops; completion
    exists only on the receiver. An optional STATUS frame (a bitmap of
    reconstructed blocks, displayed by the receiver) is specified as an
    extension for devices that can also show codes.
@@ -237,7 +246,7 @@ The full, normative statements are in `01-transfer-format.md`; in brief:
 | `03-receiver-design.md` | Receiver engine: camera pipeline, session buffers, reconstruction, verification, download. |
 | `04-ui-design.md` | UI design: information architecture, both views, interaction rules, copy deck. |
 | `05-implementation-plan.md` | Module plan, dependency changes, step order, testing plan, risks. |
-| `06-carrier-evaluation.md` | Carrier evaluation and selection: QR byte mode vs. Aztec Code vs. a custom grid carrier (including a C/C++/Rust-to-WASM implementation), measured against the contract in 01 §2. |
+| `06-carrier-evaluation.md` | Carrier evaluation and selection: QR byte mode vs. Aztec Code vs. a custom grid carrier and its colour variant (including a C/C++/Rust-to-WASM implementation), measured against the contract in 01 §2. |
 
 ---
 
@@ -287,11 +296,81 @@ block's K + M frames in any later cycle complete the block.
   (`03-receiver-design.md`). The Reliable profile trades a 2.7×
   throughput gain for a dwell time 3× longer per frame than Fast,
   for bad lighting, poor cameras, or long distances.
+- **Attempts per showing:** the dwell is spent on up to three
+  decode attempts per showing, not one (03 §6.1–6.2):
+  at 30 fps sampling the camera photographs each showing two to
+  three times, and a failed attempt is retried on the next
+  materially different photograph of the same showing; once a symbol
+  is localized, attempts crop to its region of interest (03 §6.3).
 - **Error correction matched to conditions:** EC level H everywhere
   forced the densest symbols; Q / M / L per profile keeps the symbol
   only as dense as the chosen robustness requires.
 
-### 7.3 What "done" looks like
+### 7.3 Speed-up round: combined expected effect
+
+The bounds of §7.1 are per-showing quantities; what a real transfer
+achieves depends on how showings are spent. Four design choices
+attack the gap between the planning estimate and the bound; each is
+aimed at a specific loss term, and each gain below carries its
+evidence type:
+
+- **Multiple attempts per showing** (receiver; decode costs
+  *measured*, gain *modelled*). Decoding is fast — QR ≈ 16 ms and
+  Grid ≈ 16 ms per attempt at 1080p, essentially independent of
+  symbol density — so a showing can afford several attempts, and it
+  needs them: with one attempt per showing, a single blurred
+  photograph loses the showing until it comes around again. The
+  receiver therefore samples at camera rate (up to 30/s), attempts
+  every showing on its first captured frame, and re-attempts it on
+  later, materially different captures of the same showing
+  (≤ 3 attempts), cropping to the symbol's region of interest once
+  localized (03 §6); the prefilter's bookkeeping counts only
+  attempts actually made, so a showing that arrives during a long
+  decode is never marked consumed unattempted. Successive captures
+  of one showing are **not** independent photographs — they share
+  the showing's blur, angle, and lighting — so the model does not
+  multiply per-attempt probabilities; in the completion model, the
+  re-attempts correspond to an effective capture probability rising
+  from p = 0.5 to ≈ 0.75, worth up to +40 % effective throughput on
+  the Fast profile.
+- **Extended parity from cycle 2** (protocol + sender; *simulated*).
+  Repeating identical frames wastes every capture of an already-held
+  frame; from cycle 2 every showing is fresh parity (01 §7). Monte
+  Carlo over the cycle model: mean completion time falls 19 %
+  (Balanced, p = 0.7) to 42 % (Fast, p = 0.5) versus identical
+  repetition, and the conditional post-cycle-1 tail — the part
+  experienced as "nearly done for ages" — falls 45–80 %, depending
+  on profile and p.
+- **Per-cycle shuffle within blocks** (sender; *simulated*). Zero
+  gain under independent loss; 0–38 % under position-correlated
+  loss (a fixed glare window) — near zero for Reliable (≈ 6 % at
+  worst in the simulated set), with the large end at Fast — and it
+  removes the fixed-order case where a dead window wider than M
+  makes completion impossible. It costs a permutation in the
+  schedule and nothing on the receiver.
+- **Grid Color** (new carrier; *simulated*, pending real-device
+  validation). Compositing three grid symbols into one RGB tile
+  (06 §3.6) triples frames per showing at the Reliable/Balanced
+  grid sizes: ≈ ×3 goodput versus mono Grid under mild/nominal
+  colour conditions in synthetic camera simulation, degrading to
+  ×1.5 (N = 88) under harsh colour conditions (strong crosstalk,
+  wide white-balance swing, heavy noise). It is opt-in, labelled by
+  its condition, and not offered at the Fast size. The ×3 figure is
+  a simulation result; no real display/camera pair has measured it
+  yet.
+
+Combined, the first three changes raise the *achieved* fraction of
+the §7.1 bounds — they do not move the bounds themselves, which are
+per-showing quantities. Grid Color multiplies the per-showing yield
+on top, where its colour conditions hold. The honest summary: a
+Balanced transfer that §7.1 planning-estimated at 2.6–3.6 KB/s
+should land materially closer to its 5,120 B/s bound in ordinary
+conditions, and a Grid Color transfer in good light can approach
+≈ 3× the frames per showing of mono Grid at the same frame size —
+before capture losses, and subject to the real-device validation
+above.
+
+### 7.4 What "done" looks like
 
 A transfer that today is measured in tens of minutes with an
 all-or-nothing ending becomes: pick a file, show the codes, and the

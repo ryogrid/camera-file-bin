@@ -11,10 +11,18 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   FrameType,
   MAX_FILE_SIZE,
+  PROFILES,
   decodeFrame,
   isFrameError,
   type MetaFrame,
 } from '../protocol/format'
+import {
+  buildBlockPlan,
+  cycleLength,
+  entryAt,
+  tileCount,
+  type ScheduleEntry,
+} from './schedule'
 import { SenderEngine } from './senderEngine'
 
 /** Decode the engine's current META preview frame. */
@@ -51,15 +59,25 @@ describe('SenderEngine', () => {
     expect(state.profileId).toBe('fast')
     expect(state.cycleLength).toBeLessThan(balancedCycle)
 
+    // The first showing painted after start is META, rendered
+    // through the real QR carrier. Paints are recorded through the
+    // subscription — emit() fires synchronously inside paint — rather
+    // than by polling getCurrentFrame(): under CPU contention a poll
+    // can miss slot 0 entirely and observe a later showing instead.
+    const firstEntries: ScheduleEntry[] = []
+    const unsubscribe = engine.subscribe(() => {
+      if (firstEntries.length > 0) return
+      const frame = engine.getCurrentFrame()
+      if (frame?.renderable) firstEntries.push(frame.entry)
+    })
     engine.start()
     expect(engine.getState().state).toBe('sending')
-
-    // META preview/first showing paints through the real QR carrier.
-    await vi.waitFor(
-      () => expect(engine.getCurrentFrame()?.renderable ?? null).not.toBeNull(),
-      { timeout: 5000, interval: 10 },
-    )
-    expect(engine.getCurrentFrame()?.entry.kind).toBe('meta')
+    await vi.waitFor(() => expect(firstEntries.length).toBeGreaterThan(0), {
+      timeout: 5000,
+      interval: 10,
+    })
+    expect(firstEntries[0]?.kind).toBe('meta')
+    unsubscribe()
 
     // The clock advances: at 12 fps a new showing lands within ~83 ms.
     await vi.waitFor(
@@ -139,6 +157,101 @@ describe('SenderEngine', () => {
     engine.dispose()
   })
 
+  it('grid-color: showings are tiles of three frames (02 §4.1)', async () => {
+    const engine = new SenderEngine()
+    await engine.loadFile(makeFile(5_000))
+    engine.setCarrier('grid-color')
+    let state = engine.getState()
+    expect(state.carrierId).toBe('grid-color')
+    // Balanced plan: F = 15 non-META showings, S = 16 with META —
+    // but a showing is one tile for Grid Color: 1 META tile +
+    // ceil(15/3) group tiles = 6 showings per cycle.
+    const profile = PROFILES.balanced
+    const plan = buildBlockPlan(
+      5_000,
+      profile.payloadSize,
+      profile.k,
+      profile.m,
+      profile.fps,
+    )
+    expect(cycleLength(plan)).toBe(16)
+    expect(tileCount(plan, 3)).toBe(6)
+    expect(state.cycleLength).toBe(6)
+
+    const painted: {
+      position: number
+      kind: string
+      carrier: string | null
+      modules: number | null
+    }[] = []
+    const unsubscribe = engine.subscribe((s) => {
+      if (s.state !== 'sending') return
+      const frame = engine.getCurrentFrame()
+      if (!frame?.renderable) return
+      const last = painted[painted.length - 1]
+      if (last && last.position === s.positionInCycle) return
+      painted.push({
+        position: s.positionInCycle,
+        kind: frame.entry.kind,
+        carrier: frame.renderable.carrierId,
+        modules: frame.renderable.modules,
+      })
+    })
+    engine.start()
+    await vi.waitFor(
+      () => expect(painted.some((p) => p.position >= 2)).toBe(true),
+      { timeout: 5000, interval: 10 },
+    )
+    engine.stop()
+    unsubscribe()
+    state = engine.getState()
+    expect(state.state).toBe('stopped')
+    // First showing is the META tile: a monochrome grid symbol
+    // (N = 72 for a META frame) under the colour carrier's id.
+    expect(painted[0].position).toBe(0)
+    expect(painted[0].kind).toBe('meta')
+    expect(painted[0].carrier).toBe('grid-color')
+    expect(painted[0].modules).toBe(72 + 2)
+    // Positions count tiles, never schedule entries.
+    expect(painted.every((p) => p.position < 6)).toBe(true)
+    // A group tile paints through encodeTile at the Balanced grid
+    // size (N = 88 for 817-byte frames).
+    const tilePaint = painted.find((p) => p.position >= 1)
+    expect(tilePaint?.carrier).toBe('grid-color')
+    expect(tilePaint?.modules).toBe(88 + 2)
+    engine.dispose()
+  })
+
+  it('grid-color and Fast exclude each other (04 §4.3.1)', async () => {
+    const engine = new SenderEngine()
+    await engine.loadFile(makeFile(5_000))
+    engine.setCarrier('grid-color')
+    expect(engine.getState().carrierId).toBe('grid-color')
+    // Fast is refused while Grid Color is active; the plan (and the
+    // profile) are untouched and the deck's reason is the notice.
+    engine.setProfile('fast')
+    let state = engine.getState()
+    expect(state.profileId).toBe('balanced')
+    expect(state.notice).toMatch(/Grid Color/)
+    // A compatible change still goes through and clears the notice.
+    engine.setProfile('reliable')
+    state = engine.getState()
+    expect(state.profileId).toBe('reliable')
+    expect(state.notice).toBeNull()
+    engine.dispose()
+
+    const engine2 = new SenderEngine()
+    await engine2.loadFile(makeFile(5_000))
+    engine2.setProfile('fast')
+    expect(engine2.getState().profileId).toBe('fast')
+    // Grid Color is refused while Fast is active.
+    engine2.setCarrier('grid-color')
+    state = engine2.getState()
+    expect(state.carrierId).toBe('qr')
+    expect(state.notice).toMatch(/Fast profile/)
+    engine2.dispose()
+  })
+
   it('prepares an empty file as a META-only transfer', async () => {
     const engine = new SenderEngine()
     await engine.loadFile(makeFile(0, 'empty.txt'))
@@ -148,4 +261,104 @@ describe('SenderEngine', () => {
     expect(state.blockCount).toBe(0)
     engine.dispose()
   })
+
+  it(
+    'emits exactly the schedule sequence over 3 cycles (01 §7)',
+    async () => {
+      // Fast profile, 5,000 B → C = 5 chunks, one block (K′ = 5),
+      // F = 5 + 4 = 9 non-META showings, S = 10 with META positions.
+      const engine = new SenderEngine()
+      await engine.loadFile(makeFile(5_000))
+      engine.setProfile('fast')
+      const profile = PROFILES.fast
+      const plan = buildBlockPlan(
+        5_000,
+        profile.payloadSize,
+        profile.k,
+        profile.m,
+        profile.fps,
+      )
+      const s = cycleLength(plan)
+      expect(s).toBe(10)
+
+      // Record every painted showing (state.cycle counts completed
+      // cycles, i.e. it is the 0-based index of the current cycle).
+      const seen: { cycle: number; position: number; entry: ScheduleEntry }[] = []
+      const unsubscribe = engine.subscribe((state) => {
+        if (state.state !== 'sending') return
+        const frame = engine.getCurrentFrame()
+        if (!frame) return
+        const last = seen[seen.length - 1]
+        if (
+          last &&
+          last.cycle === state.cycle &&
+          last.position === state.positionInCycle
+        ) {
+          return
+        }
+        seen.push({
+          cycle: state.cycle,
+          position: state.positionInCycle,
+          entry: frame.entry,
+        })
+      })
+      engine.start()
+      // Wait until the run has painted to the end of cycle 3
+      // (state.cycle is the 0-based cycle index, so the last cycle's
+      // absolute slot is 3·s − 1; allow the final few slots to be
+      // lost to contention, as the assertions below do).
+      await vi.waitFor(
+        () =>
+          expect(
+            seen.length > 0 &&
+              seen[seen.length - 1].cycle * s + seen[seen.length - 1].position >=
+                3 * s - 3,
+          ).toBe(true),
+        { timeout: 20000, interval: 25 },
+      )
+      engine.stop()
+      unsubscribe()
+
+      // Every painted showing must be exactly the schedule's entry
+      // for its (cycle, position) — indices, kinds, META positions —
+      // and the paints must follow the schedule order. (A showing
+      // whose encoding misses its slot under CPU contention is held
+      // or skipped by design, 02 §5.3, so the recorded paints are a
+      // subsequence of the full 3-cycle enumeration, not necessarily
+      // all of it; the schedule itself is pinned exhaustively in
+      // schedule.test.ts.)
+      const expected: { cycle: number; position: number; entry: ScheduleEntry }[] = []
+      for (let cycle = 0; cycle < 3; cycle++) {
+        for (let i = 0; i < s; i++) {
+          expected.push({ cycle, position: i, entry: entryAt(plan, cycle + 1, i) })
+        }
+      }
+      let cursor = 0
+      for (const record of seen) {
+        while (
+          cursor < expected.length &&
+          (expected[cursor].cycle !== record.cycle ||
+            expected[cursor].position !== record.position)
+        ) {
+          cursor++
+        }
+        expect(cursor).toBeLessThan(expected.length)
+        expect(record.entry).toEqual(expected[cursor].entry)
+        cursor++
+      }
+      // At most a few showings may be lost to contention.
+      expect(seen.length).toBeGreaterThanOrEqual(3 * s - 3)
+      // Cycles ≥ 2 emitted no DATA at all, and every parity index
+      // shown in cycle 2 is an extended one, in [M, M + K′ + M).
+      const later = seen.filter((r) => r.cycle >= 1)
+      expect(later.length).toBeGreaterThan(0)
+      expect(later.every((r) => r.entry.kind !== 'data')).toBe(true)
+      for (const r of seen.filter((r) => r.cycle === 1 && r.entry.kind === 'parity')) {
+        expect(r.entry.frame).toBeGreaterThanOrEqual(profile.m)
+        expect(r.entry.frame).toBeLessThan(profile.m + 9)
+      }
+      engine.dispose()
+    },
+    30_000,
+  )
 })

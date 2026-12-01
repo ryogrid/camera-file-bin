@@ -53,7 +53,7 @@ export default function SenderPanel({ engine }: SenderPanelProps) {
   const [hintDismissedFor, setHintDismissedFor] = useState<string | null>(null)
   const [renderable, setRenderable] = useState<CodeRenderable | null>(null)
   const [carrierInfos, setCarrierInfos] = useState<CarrierInfo[]>(() =>
-    CARRIER_INFOS.filter((info) => info.id !== 'grid'),
+    CARRIER_INFOS.filter((info) => info.id !== 'grid' && info.id !== 'grid-color'),
   )
 
   /* The Code-type setting lists only carriers the build actually
@@ -246,6 +246,11 @@ export default function SenderPanel({ engine }: SenderPanelProps) {
             <div className="radio-cards" role="radiogroup" aria-label="Profile">
               {PROFILE_ORDER.map((id) => {
                 const profile = PROFILES[id]
+                /* Grid Color × Fast exclusion (04 §4.3.1): with
+                 * Grid Color active the Fast card is disabled, with
+                 * the deck's reason inline (profile.disabled.color). */
+                const disabledByColor =
+                  id === 'fast' && state.carrierId === 'grid-color'
                 return (
                   <label key={id} className="radio-card">
                     <input
@@ -253,6 +258,7 @@ export default function SenderPanel({ engine }: SenderPanelProps) {
                       name="profile"
                       value={id}
                       checked={state.profileId === id}
+                      disabled={disabledByColor}
                       onChange={() => engine.setProfile(id)}
                     />
                     <span className="radio-card-text">
@@ -263,6 +269,12 @@ export default function SenderPanel({ engine }: SenderPanelProps) {
                         {formatBytes(profile.payloadSize)} per frame · {profile.fps}{' '}
                         fps
                       </span>
+                      {disabledByColor && (
+                        <span className="radio-card-trade">
+                          Not available with Grid Color — it carries the Reliable
+                          and Balanced frame sizes only.
+                        </span>
+                      )}
                     </span>
                   </label>
                 )
@@ -274,20 +286,42 @@ export default function SenderPanel({ engine }: SenderPanelProps) {
             <fieldset className="radio-fieldset" disabled={!settingsEnabled}>
               <legend>Code type</legend>
               <div className="radio-cards" role="radiogroup" aria-label="Code type">
-                {carrierInfos.map((info) => (
-                  <label key={info.id} className="radio-card">
-                    <input
-                      type="radio"
-                      name="carrier"
-                      value={info.id}
-                      checked={state.carrierId === info.id}
-                      onChange={() => engine.setCarrier(info.id)}
-                    />
-                    <span className="radio-card-text">
-                      <span className="radio-card-title">{info.label}</span>
-                    </span>
-                  </label>
-                ))}
+                {carrierInfos.map((info) => {
+                  /* Grid Color × Fast exclusion (04 §4.3.1): with
+                   * Fast active the Grid Color option is disabled,
+                   * with the deck's reason inline
+                   * (carrier.disabled.fast). */
+                  const disabledByFast =
+                    info.id === 'grid-color' && state.profileId === 'fast'
+                  return (
+                    <label key={info.id} className="radio-card">
+                      <input
+                        type="radio"
+                        name="carrier"
+                        value={info.id}
+                        checked={state.carrierId === info.id}
+                        disabled={disabledByFast}
+                        onChange={() => engine.setCarrier(info.id)}
+                      />
+                      <span className="radio-card-text">
+                        <span className="radio-card-title">{info.label}</span>
+                        {disabledByFast && (
+                          <span className="radio-card-trade">
+                            Not available with the Fast profile — Grid Color has
+                            no symbol for a Fast frame.
+                          </span>
+                        )}
+                        {info.id === 'grid-color' && (
+                          <span className="radio-card-trade">
+                            Colour conditions decide: night shift / blue-light
+                            filters or tinted lighting can make this slower than
+                            plain Grid.
+                          </span>
+                        )}
+                      </span>
+                    </label>
+                  )
+                })}
               </div>
             </fieldset>
           )}

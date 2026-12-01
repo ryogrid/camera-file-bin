@@ -272,6 +272,7 @@ than by technology:
 Code type:  (•) QR — most compatible
             ( ) Aztec — no margins, central finder
             ( ) Grid — fastest, experimental
+            ( ) Grid Color — up to 3× in good light
 ```
 
 - The option list and the default come from `06-carrier-evaluation.md`
@@ -283,6 +284,20 @@ Code type:  (•) QR — most compatible
   that arrives.
 - Like the profile, it can be changed only while idle/ready or stopped
   (02 §6) and is disabled while running or paused.
+- **Grid Color and Fast exclude each other.** Grid Color exists only
+  at the two smaller grid sizes (06 §3.6), which carry the Reliable
+  and Balanced frame sizes; there is no Grid Color symbol for a Fast
+  frame. Selecting Grid Color therefore disables the Fast profile
+  card, and selecting Fast disables the Grid Color option, each with
+  the reason shown inline. The mono Grid option is unaffected and
+  remains available at every profile.
+- Under the Grid Color option, a caption states its condition
+  honestly: `Colour conditions decide: night shift / blue-light
+  filters or tinted lighting can make this slower than plain Grid.`
+  The label's "up to 3×" is the good-light figure from 06 §3.6's
+  evaluation, not a promise; in poor colour conditions the same
+  transfer on mono Grid finishes sooner, and switching is one
+  setting (Stop first, per the rule above).
 
 ### 4.4 Code stage
 
@@ -536,6 +551,10 @@ Short, plain, no exclamation marks. `{…}` are interpolated values.
 | carrier.qr | `QR — most compatible` |
 | carrier.aztec | `Aztec — no margins, central finder` |
 | carrier.grid | `Grid — fastest, experimental` |
+| carrier.gridcolor | `Grid Color — up to 3× in good light` |
+| carrier.gridcolor.note | `Colour conditions decide: night shift / blue-light filters or tinted lighting can make this slower than plain Grid.` |
+| carrier.disabled.fast | `Not available with the Fast profile — Grid Color has no symbol for a Fast frame.` |
+| profile.disabled.color | `Not available with Grid Color — it carries the Reliable and Balanced frame sizes only.` |
 | btn.start | `Start` |
 | btn.pause | `Pause` |
 | btn.resume | `Resume` |
@@ -608,8 +627,9 @@ Short, plain, no exclamation marks. `{…}` are interpolated values.
 - **A3.** Wake Lock and fullscreen are progressive enhancements; both
   have specified fallbacks, so their absence on a given browser changes
   hints, never behaviour.
-- **A4.** The carrier set (expected: QR, Aztec, and a custom grid code)
-  and the default carrier are decided by `06-carrier-evaluation.md`,
+- **A4.** The carrier set (expected: QR, Aztec, a custom grid code, and
+  its colour variant) and the default carrier are decided by
+  `06-carrier-evaluation.md`,
   which had not been written when this document was produced. The UI
   depends only on the carrier layer's reported capabilities (display
   name, margin requirement, payload capacity); if the evaluation drops

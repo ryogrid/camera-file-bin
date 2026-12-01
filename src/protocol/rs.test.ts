@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { rsEncodeBlock, rsReconstruct } from './rs'
+import { rsEncodeBlock, rsParityForIndex, rsReconstruct } from './rs'
 import { PROFILES } from './format'
 import { combinations, mulberry32, randomBytes } from './testUtils'
 
@@ -184,5 +184,126 @@ describe('rsEncodeBlock / rsReconstruct', () => {
     // (an erasure by position) and reconstructs from the rest.
     const shards = all.map((shard, i) => (i === 0 ? null : shard))
     expectChunksEqual(rsReconstruct(shards, k, m), data)
+  })
+})
+
+describe('extended parity (01 §§6.2, 7)', () => {
+  it('rsParityForIndex agrees with rsEncodeBlock for j < M', () => {
+    for (const profile of [PROFILES.reliable, PROFILES.balanced, PROFILES.fast]) {
+      const { k, m } = profile
+      const p = 64 // small coding length; the algebra is length-independent
+      const rand = mulberry32(0x9000 + k * 64 + m)
+      const data = Array.from({ length: k }, () => randomBytes(rand, p))
+      const blockParity = rsEncodeBlock(data, k, m, p)
+      for (let j = 0; j < m; j++) {
+        expect(rsParityForIndex(data, k, j, p)).toEqual(blockParity[j])
+      }
+    }
+  })
+
+  it('rsParityForIndex is deterministic — a repeated (block, j) is byte-identical', () => {
+    const rand = mulberry32(0x9010)
+    const data = Array.from({ length: 8 }, () => randomBytes(rand, 50))
+    const a = rsParityForIndex(data, 8, 100, 50)
+    const b = rsParityForIndex(data, 8, 100, 50)
+    expect(a).toEqual(b)
+    // Distinct indices give distinct rows (and, for random data,
+    // distinct payloads).
+    expect(rsParityForIndex(data, 8, 101, 50)).not.toEqual(a)
+  })
+
+  it('reconstructs from mixes of DATA and extended parity (j ≥ M, incl. j = 255 − K)', () => {
+    for (const profile of [PROFILES.reliable, PROFILES.balanced, PROFILES.fast]) {
+      const { k, m } = profile
+      const p = 64
+      const rand = mulberry32(0x9100 + k * 64 + m)
+      const data = Array.from({ length: k }, () => randomBytes(rand, p))
+      const maxJ = 255 - k
+      // Keep every third DATA frame; fill the rest with extended
+      // parity at consecutive indices from M, plus the maximum index.
+      const keptData: number[] = []
+      for (let i = 0; i < k; i++) if (i % 3 === 0) keptData.push(i)
+      const missing = k - keptData.length
+      const parityIdx: number[] = []
+      for (let t = 0; t < missing - 1; t++) parityIdx.push(m + t)
+      parityIdx.push(maxJ)
+      expect(parityIdx.length).toBe(missing)
+
+      const slots = maxJ + 1 // parity slots: one past the largest index
+      const shards: (Uint8Array | null)[] = new Array(k + slots).fill(null)
+      for (const i of keptData) shards[i] = data[i]
+      for (const j of parityIdx) shards[k + j] = rsParityForIndex(data, k, j, p)
+      expectChunksEqual(rsReconstruct(shards, k, slots), data)
+
+      // One frame fewer than K (drop the max-index parity) → null.
+      shards[k + maxJ] = null
+      expect(rsReconstruct(shards, k, slots)).toBeNull()
+    }
+  })
+
+  it('reconstructs from a random mix of cycle-1 and extended parity', () => {
+    const { k, m } = PROFILES.balanced
+    const p = 64
+    const rand = mulberry32(0x9200)
+    const pool: number[] = []
+    for (let j = 0; j < m + 16; j++) pool.push(j)
+    pool.push(255 - k)
+    for (let trial = 0; trial < 25; trial++) {
+      const data = Array.from({ length: k }, () => randomBytes(rand, p))
+      // A random K-subset of all frames (DATA ∪ parity pool).
+      const frames: { slot: number; payload: Uint8Array }[] = []
+      for (let i = 0; i < k; i++) frames.push({ slot: i, payload: data[i] })
+      for (const j of pool) {
+        frames.push({ slot: k + j, payload: rsParityForIndex(data, k, j, p) })
+      }
+      for (let i = frames.length - 1; i > 0; i--) {
+        const j = Math.floor(rand() * (i + 1))
+        ;[frames[i], frames[j]] = [frames[j], frames[i]]
+      }
+      const slots = 256 - k
+      const shards: (Uint8Array | null)[] = new Array(k + slots).fill(null)
+      for (const f of frames.slice(0, k)) shards[f.slot] = f.payload
+      expectChunksEqual(rsReconstruct(shards, k, slots), data)
+    }
+  })
+
+  it('last block: virtual chunks plus extended parity reconstruct', () => {
+    // Balanced parameters; K′ = 13 real chunks (last one short), the
+    // rest virtual. 10 DATA + 3 extended parity (one at the maximum
+    // index) + 19 virtuals = K frames.
+    const rand = mulberry32(0x9300)
+    const { k, m, payloadSize: p } = PROFILES.balanced
+    const kp = 13
+    const real: Uint8Array[] = []
+    for (let i = 0; i < kp - 1; i++) real.push(randomBytes(rand, p))
+    real.push(randomBytes(rand, 400))
+    const paddedReal = real.map((chunk) => {
+      const out = new Uint8Array(p)
+      out.set(chunk)
+      return out
+    })
+    const expected = [...paddedReal]
+    while (expected.length < k) expected.push(new Uint8Array(p))
+
+    const slots = 256 - k
+    const shards: (Uint8Array | null)[] = new Array(k + slots).fill(null)
+    for (let i = 0; i < 10; i++) shards[i] = real[i]
+    for (let i = kp; i < k; i++) shards[i] = new Uint8Array(p) // virtuals
+    for (const j of [m, m + 5, 255 - k]) {
+      shards[k + j] = rsParityForIndex(real, k, j, p)
+    }
+    expectChunksEqual(rsReconstruct(shards, k, slots), expected)
+  })
+
+  it('rejects parity indices outside 0..255 − K', () => {
+    const rand = mulberry32(0x9400)
+    const data = Array.from({ length: 4 }, () => randomBytes(rand, 16))
+    expect(() => rsParityForIndex(data, 4, 252)).toThrow(RangeError) // 4 + 252 > 255
+    expect(() => rsParityForIndex(data, 4, -1)).toThrow(RangeError)
+    expect(rsParityForIndex(data, 4, 251)).toHaveLength(16) // 4 + 251 = 255: the maximum
+    expect(() => rsParityForIndex(data, 33, 0)).toThrow(RangeError) // k > 32
+    expect(() =>
+      rsReconstruct(new Array(4 + 253).fill(null), 4, 253),
+    ).toThrow(RangeError) // slot count beyond the index space
   })
 })

@@ -24,11 +24,12 @@ import {
   type MetaInfo,
   type ProfileId,
 } from '../protocol/format'
-import { rsEncodeBlock } from '../protocol/rs'
+import { rsEncodeBlock, rsParityForIndex } from '../protocol/rs'
 import { Sha256Stream } from '../protocol/sha256'
 import {
   META_ROBUSTNESS,
   createCarrierEncoder,
+  framesPerShowingOf,
   type CarrierEncoder,
   type CarrierId,
   type CarrierRenderable,
@@ -39,6 +40,8 @@ import {
   chunksInBlock,
   cycleLength,
   entryAt,
+  tileAt,
+  tileCount,
   type BlockPlan,
   type ScheduleEntry,
 } from './schedule'
@@ -68,7 +71,11 @@ export interface SenderState {
   cycle: number
   /** Schedule index currently displayed (within the cycle). */
   positionInCycle: number
-  /** Frames per cycle, META showings included. */
+  /**
+   * Showings per cycle, META showings included. For a multi-frame
+   * carrier (Grid Color) a showing is one tile, so this counts
+   * tiles, not schedule entries (02 §4.1).
+   */
   cycleLength: number
   /** Estimated seconds for one full cycle at the profile's fps. */
   estimatedCycleSeconds: number
@@ -101,12 +108,30 @@ const ROBUSTNESS: Record<ProfileId, CarrierRobustness> = {
   fast: 'low',
 }
 
+/**
+ * Grid Color × Fast exclusion (04 §4.3.1, copy deck §7): Grid Color
+ * has no symbol for a Fast frame, so the combination is refused
+ * with the deck's reason as a notice. The panel disables the
+ * controls in normal flow; this is the engine-side backstop, and
+ * the carrier's `CarrierCapacityError` is the last resort if a
+ * Fast frame ever reached `encodeTile` anyway.
+ */
+const NOTICE_COLOR_WITH_FAST =
+  'Not available with the Fast profile — Grid Color has no symbol for a Fast frame.'
+const NOTICE_FAST_WITH_COLOR =
+  'Not available with Grid Color — it carries the Reliable and Balanced frame sizes only.'
+
 const HASH_SLICE_BYTES = 4 * 1024 * 1024
 
 interface PreparedBlock {
   /** True (unpadded) chunk payloads, K′ of them. */
   chunks: Uint8Array[]
-  /** M parity payloads, each exactly P bytes. */
+  /**
+   * The M cycle-1 parity payloads, each exactly P bytes. Extended
+   * parity (cycles ≥ 2, indices ≥ M) is not cached here: it is
+   * generated per slot from `chunks` via rsParityForIndex (01 §7,
+   * 02 §3.2).
+   */
   parity: Uint8Array[]
 }
 
@@ -177,10 +202,23 @@ export class SenderEngine {
   private paintedRenderable: CarrierRenderable | null = null
   private paintTimes: number[] = []
 
-  // Encode-ahead: renderables are prepared one showing ahead of paint.
+  // Encode-ahead: renderables are prepared one showing ahead of
+  // paint. Both caches are keyed by ABSOLUTE slot (cycle · S +
+  // position), not by position: from cycle 2 a position shows a
+  // different frame (extended parity) than it did in cycle 1, so a
+  // position-keyed cache would serve stale renderables across the
+  // cycle boundary.
   private renderableCache = new Map<number, Promise<CarrierRenderable>>()
   private resolvedRenderables = new Map<number, CarrierRenderable>()
   private metaRenderable: CarrierRenderable | null = null
+  /**
+   * Bumped whenever the renderable caches are cleared (loadFile,
+   * replan, removeFile). An encode started before the clear may
+   * still resolve afterwards; the generation guard keeps such a
+   * stale renderable — encoded for the previous plan/carrier — out
+   * of `resolvedRenderables`, where `advanceTo` would paint it.
+   */
+  private renderableGeneration = 0
 
   private wakeLock: WakeLockSentinelLike | null = null
   private prepareSeq = 0
@@ -211,9 +249,23 @@ export class SenderEngine {
     }
   }
 
+  /**
+   * Showings in one cycle for the active carrier: schedule entries
+   * for `framesPerShowing = 1` carriers, tiles for Grid Color
+   * (02 §4.1). The display clock, the encode-ahead caches, and the
+   * state readout all count in this unit — a tile is one showing.
+   */
+  private showingsPerCycle(): number {
+    if (!this.plan) return 0
+    const perShowing = framesPerShowingOf(this.carrierId)
+    return perShowing > 1
+      ? tileCount(this.plan, perShowing)
+      : cycleLength(this.plan)
+  }
+
   getState(): SenderState {
     const plan = this.plan
-    const len = plan ? cycleLength(plan) : 0
+    const len = plan ? this.showingsPerCycle() : 0
     return {
       state: this.status,
       fileName: this.file ? this.file.name : null,
@@ -300,6 +352,7 @@ export class SenderEngine {
     this.blockLoading.clear()
     this.renderableCache.clear()
     this.resolvedRenderables.clear()
+    this.renderableGeneration++
     this.metaRenderable = null
     this.paintedPosition = -1
     this.paintedRenderable = null
@@ -408,6 +461,7 @@ export class SenderEngine {
     this.blockLoading.clear()
     this.renderableCache.clear()
     this.resolvedRenderables.clear()
+    this.renderableGeneration++
     this.metaRenderable = null
     this.paintedPosition = -1
     this.paintedRenderable = null
@@ -424,6 +478,13 @@ export class SenderEngine {
   setProfile(id: ProfileId): void {
     if (this.status !== 'ready' && this.status !== 'stopped') return
     if (id === this.profileId || !this.file || !this.meta) return
+    if (id === 'fast' && this.carrierId === 'grid-color') {
+      // Grid Color × Fast exclusion (04 §4.3.1): refuse, with the
+      // deck's reason surfaced as a notice; the plan is untouched.
+      this.notice = NOTICE_FAST_WITH_COLOR
+      this.emit()
+      return
+    }
     this.profileId = id
     this.replan()
   }
@@ -432,6 +493,11 @@ export class SenderEngine {
   setCarrier(id: string): void {
     if (this.status !== 'ready' && this.status !== 'stopped') return
     if (id === this.carrierId || !this.file || !this.meta) return
+    if (id === 'grid-color' && this.profileId === 'fast') {
+      this.notice = NOTICE_COLOR_WITH_FAST
+      this.emit()
+      return
+    }
     this.carrierId = id as CarrierId
     this.replan()
   }
@@ -439,6 +505,10 @@ export class SenderEngine {
   /** Re-run preparation steps 3–4 (02 §6): new plan, new META, hash reused. */
   private replan(): void {
     if (!this.file || !this.meta) return
+    // A replan supersedes the previous preparation: invalidate any
+    // still-pending loadFile continuation (its META-preview write
+    // is seq-guarded) so it cannot overwrite this plan's state.
+    const seq = ++this.prepareSeq
     // A replan changes P/K/M, hence the META content — and 01 §4.1
     // forbids two different META contents under one session ID, so a
     // replan is a new transfer and takes a fresh session ID (01
@@ -466,6 +536,7 @@ export class SenderEngine {
     this.blockLoading.clear()
     this.renderableCache.clear()
     this.resolvedRenderables.clear()
+    this.renderableGeneration++
     this.metaRenderable = null
     this.paintedPosition = -1
     this.paintedRenderable = null
@@ -473,11 +544,12 @@ export class SenderEngine {
     this.paintedEntry = { kind: 'meta', block: 0, frame: 0 }
     this.paintedBytes = this.metaFrameBytes
     this.error = null
+    this.notice = null
     this.status = 'ready'
     this.emit()
     void this.renderableFor(0)
       .then((r) => {
-        if (!this.disposed) {
+        if (seq === this.prepareSeq && !this.disposed) {
           this.metaRenderable = r
           this.emit()
         }
@@ -599,30 +671,52 @@ export class SenderEngine {
 
   private advanceTo(absoluteSlot: number): void {
     if (!this.plan) return
-    const len = cycleLength(this.plan)
+    const len = this.showingsPerCycle()
     const position = absoluteSlot % len
     const cycle = Math.floor(absoluteSlot / len)
     if (position === this.paintedPosition && cycle === this.paintedCycle) return
 
-    const ready = this.resolvedRenderables.get(position)
+    const ready = this.resolvedRenderables.get(absoluteSlot)
     if (ready) {
       this.paint(position, cycle, ready)
       return
     }
     // Encode-ahead missed the boundary: hold the current frame one
     // extra slot (safe — receivers dedup repeats) and paint as soon
-    // as the rendering lands, if it is still the current target.
-    void this.renderableFor(position).then(
+    // as the rendering lands, if that absolute slot is still the
+    // current target (a same-position slot of a later cycle shows a
+    // different frame from cycle 2 on, so position alone no longer
+    // identifies the target).
+    void this.renderableFor(absoluteSlot).then(
       (r) => {
         if (this.status !== 'sending') return
         const profile = PROFILES[this.profileId]
         const nowSlot = Math.floor(this.phaseMs / (1000 / profile.fps))
-        if (nowSlot % len === position && this.paintedPosition !== position) {
-          this.paint(position, Math.floor(nowSlot / len), r)
+        if (
+          nowSlot === absoluteSlot &&
+          !(position === this.paintedPosition && cycle === this.paintedCycle)
+        ) {
+          this.paint(position, cycle, r)
         }
       },
       (err: unknown) => this.failEncode(err),
     )
+  }
+
+  /**
+   * The representative schedule entry of one showing, for the state
+   * readout (frame kind, block): the entry itself for single-frame
+   * carriers; for a tile, its first entry (a META tile's entry is
+   * the META entry).
+   */
+  private showingEntry(cycle: number, position: number): ScheduleEntry {
+    if (!this.plan) return { kind: 'meta', block: 0, frame: 0 }
+    const perShowing = framesPerShowingOf(this.carrierId)
+    if (perShowing === 1) return entryAt(this.plan, cycle + 1, position)
+    const tile = tileAt(this.plan, cycle + 1, position, perShowing)
+    return tile.kind === 'meta'
+      ? { kind: 'meta', block: 0, frame: 0 }
+      : tile.entries[0]
   }
 
   private paint(position: number, cycle: number, renderable: CarrierRenderable): void {
@@ -630,25 +724,29 @@ export class SenderEngine {
     this.paintedPosition = position
     this.paintedCycle = cycle
     this.paintedRenderable = renderable
-    this.paintedEntry = entryAt(this.plan, position)
+    // `cycle` here counts completed cycles (0-based); the schedule's
+    // cycles are 1-based (01 §7).
+    this.paintedEntry = this.showingEntry(cycle, position)
     this.paintTimes.push(performance.now())
     // The painted frame's bytes, for views that render payloads.
+    // For a tile showing this is the tile's first frame.
     void this.frameBytes(this.paintedEntry).then((bytes) => {
-      if (this.paintedPosition === position) {
+      if (this.paintedPosition === position && this.paintedCycle === cycle) {
         this.paintedBytes = bytes
       }
     })
-    // Prune the encode-ahead caches to the current + next showing and
-    // start preparing the next one.
-    const len = cycleLength(this.plan)
-    const next = (position + 1) % len
+    // Prune the encode-ahead caches to the current + next showing
+    // (absolute slots) and start preparing the next one.
+    const len = this.showingsPerCycle()
+    const currentKey = cycle * len + position
+    const nextKey = currentKey + 1
     for (const key of [...this.renderableCache.keys()]) {
-      if (key !== position && key !== next) this.renderableCache.delete(key)
+      if (key !== currentKey && key !== nextKey) this.renderableCache.delete(key)
     }
     for (const key of [...this.resolvedRenderables.keys()]) {
-      if (key !== position && key !== next) this.resolvedRenderables.delete(key)
+      if (key !== currentKey && key !== nextKey) this.resolvedRenderables.delete(key)
     }
-    void this.renderableFor(next).catch(() => {
+    void this.renderableFor(nextKey).catch(() => {
       // A failure here surfaces when the next showing is due.
     })
     this.emit()
@@ -675,26 +773,98 @@ export class SenderEngine {
     return pending
   }
 
-  private renderableFor(position: number): Promise<CarrierRenderable> {
-    const existing = this.renderableCache.get(position)
+  /**
+   * The renderable for one absolute slot (cycle · S + position).
+   * Absolute addressing is what keeps the encode-ahead pipeline
+   * correct across cycle boundaries: a position's frame changes from
+   * cycle 2 on (extended parity), so the caches must not confuse a
+   * slot with the same position in another cycle.
+   */
+  private renderableFor(absoluteSlot: number): Promise<CarrierRenderable> {
+    const existing = this.renderableCache.get(absoluteSlot)
     if (existing) return existing
     const promise = (async () => {
       if (!this.plan) throw new Error('no plan')
-      const entry = entryAt(this.plan, position)
+      const generation = this.renderableGeneration
+      const len = this.showingsPerCycle()
+      const cycle = Math.floor(absoluteSlot / len)
+      const position = absoluteSlot % len
+      const encoder = await this.encoderFor(this.carrierId)
+      const perShowing = framesPerShowingOf(this.carrierId)
+      if (perShowing > 1) {
+        return this.renderableForTile(
+          encoder,
+          perShowing,
+          cycle,
+          position,
+          absoluteSlot,
+          generation,
+        )
+      }
+      const entry = entryAt(this.plan, cycle + 1, position)
       const bytes = await this.frameBytes(entry)
       // META is always encoded at the strongest robustness (01 §4.1:
       // QR level Q regardless of profile); DATA/PARITY use the
       // profile's mapped level.
       const robustness: CarrierRobustness =
         entry.kind === 'meta' ? META_ROBUSTNESS : ROBUSTNESS[this.profileId]
-      const encoder = await this.encoderFor(this.carrierId)
       const renderable = await encoder.encode(bytes, { robustness })
-      this.resolvedRenderables.set(position, renderable)
-      if (entry.kind === 'meta') this.metaRenderable = renderable
+      if (generation === this.renderableGeneration) {
+        this.resolvedRenderables.set(absoluteSlot, renderable)
+        if (entry.kind === 'meta') this.metaRenderable = renderable
+      }
       return renderable
     })()
-    this.renderableCache.set(position, promise)
+    this.renderableCache.set(absoluteSlot, promise)
     return promise
+  }
+
+  /**
+   * The renderable for one showing of a multi-frame carrier
+   * (Grid Color, 02 §4.1): a META showing is a single-symbol tile
+   * through the carrier's plain `encode()` (a monochrome grid
+   * symbol); any other showing groups the next `perShowing`
+   * non-META schedule entries — peeked across META entries by
+   * `tileAt`, never consuming or flushing a group for one — into
+   * one `encodeTile` call. `cycle` is the 0-based cycle count, as
+   * in `renderableFor`.
+   */
+  private async renderableForTile(
+    encoder: CarrierEncoder,
+    perShowing: number,
+    cycle: number,
+    position: number,
+    absoluteSlot: number,
+    generation: number,
+  ): Promise<CarrierRenderable> {
+    if (!this.plan || !this.metaFrameBytes) throw new Error('no plan')
+    const tile = tileAt(this.plan, cycle + 1, position, perShowing)
+    if (tile.kind === 'meta') {
+      const renderable = await encoder.encode(this.metaFrameBytes, {
+        robustness: META_ROBUSTNESS,
+      })
+      if (generation === this.renderableGeneration) {
+        this.resolvedRenderables.set(absoluteSlot, renderable)
+        this.metaRenderable = renderable
+      }
+      return renderable
+    }
+    if (!encoder.encodeTile) {
+      throw new Error(
+        `carrier ${this.carrierId} groups ${perShowing} frames per showing but provides no encodeTile`,
+      )
+    }
+    const frames: Uint8Array[] = []
+    for (const entry of tile.entries) {
+      frames.push(await this.frameBytes(entry))
+    }
+    const renderable = await encoder.encodeTile(frames, {
+      robustness: ROBUSTNESS[this.profileId],
+    })
+    if (generation === this.renderableGeneration) {
+      this.resolvedRenderables.set(absoluteSlot, renderable)
+    }
+    return renderable
   }
 
   private async frameBytes(entry: ScheduleEntry): Promise<Uint8Array> {
@@ -709,12 +879,23 @@ export class SenderEngine {
         block.chunks[entry.frame],
       )
     }
-    return encodeParity(
-      this.sessionId,
-      entry.block,
-      entry.frame,
-      block.parity[entry.frame],
-    )
+    // PARITY: cycle-1 indices come from the block's cached encode;
+    // extended indices (cycles ≥ 2) are generated streaming, one
+    // frame at a time, over the block's chunks (02 §3.2) — a whole
+    // cycle of parity is never pre-generated. The coefficient rule
+    // depends only on the index, so a repeated (block, j) — after an
+    // index-space wrap, or a block re-preparation — regenerates the
+    // byte-identical payload.
+    const payload =
+      entry.frame < this.plan.m
+        ? block.parity[entry.frame]
+        : rsParityForIndex(
+            block.chunks,
+            this.plan.k,
+            entry.frame,
+            this.plan.chunkSize,
+          )
+    return encodeParity(this.sessionId, entry.block, entry.frame, payload)
   }
 
   /**

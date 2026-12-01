@@ -18,13 +18,19 @@
  * frame the primary decoder would have caught.
  */
 
-import type { CapturedFrame, CarrierDecoder } from './decoder';
+import type {
+  CapturedFrame,
+  CarrierDecoder,
+  SymbolBounds,
+} from './decoder';
 
 /* Minimal structural types for the BarcodeDetector API, which is
  * not part of TypeScript's DOM lib. Only what this file uses. */
 interface DetectedBarcodeLike {
   rawValue: string;
   format: string;
+  /** Symbol location in the source image, where the platform reports it. */
+  boundingBox?: { x: number; y: number; width: number; height: number };
 }
 
 interface BarcodeDetectorLike {
@@ -52,6 +58,7 @@ export class BarcodeDetectorDecoder implements CarrierDecoder {
 
   private detector: BarcodeDetectorLike | null = null;
   private initPromise: Promise<void> | null = null;
+  private bounds: SymbolBounds | null = null;
 
   /** True where the platform exposes the API at all. */
   static isApiPresent(): boolean {
@@ -92,9 +99,19 @@ export class BarcodeDetectorDecoder implements CarrierDecoder {
     }
     const first = found.find((barcode) => barcode.rawValue.length > 0);
     if (!first) return null;
+    if (first.boundingBox) {
+      // Reported for the §6.3 ROI; this path does not itself
+      // consume an ROI (no `wantsRoi`), it only localizes.
+      this.bounds = { ...first.boundingBox };
+    }
     // Candidate bytes only — see the binary caveat above. Whether
     // these bytes are a real frame is the validator's call.
     return new TextEncoder().encode(first.rawValue);
+  }
+
+  /** Bounds of the most recently detected symbol (`03` §6.3). */
+  lastSymbolBounds(): SymbolBounds | null {
+    return this.bounds;
   }
 
   dispose(): void {

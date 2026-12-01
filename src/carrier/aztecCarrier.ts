@@ -54,6 +54,7 @@ export interface AztecCarrierOptions {
 class AztecCarrierEncoder implements CarrierEncoder {
   readonly id = 'aztec';
   readonly displayName = 'Aztec Code';
+  readonly framesPerShowing = 1 as const;
 
   private initPromise: Promise<void> | null = null;
 

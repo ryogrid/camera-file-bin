@@ -221,7 +221,8 @@ The per-frame decoder chain is specified **here, once**; `05` and
 `06` reference this order and do not restate variants of it. For each
 captured frame that passes the prefilter (§6.2), the pipeline tries,
 in order, with early exit on the first candidate that validates as a
-frame (§2):
+frame (§2) — the Grid stage's chromatic mode (step 3) is the one
+exception, since it can return up to three frames from one capture:
 
 1. **Stickiness** — the decoder that produced the most recent valid
    frame. A session uses one carrier throughout in practice, so the
@@ -232,7 +233,29 @@ frame (§2):
    but never lose a frame (§4.2).
 3. **Grid decoder** (§8), when the grid carrier is registered: the
    cheapest per-frame attempt (~1–3 ms), so it precedes the general
-   decoder.
+   decoder. The stage first attempts the capture's luminance — mono
+   Grid, and the luma of a colour symbol. **The chroma test is
+   decisive, not the luminance result:** if the capture is
+   chromatic, the stage splits the capture into its R, G, and B
+   planes and attempts the Grid decoder on each plane as a
+   luminance image (the `grid-color` carrier, 06 §3.6), **whether
+   or not the luminance attempt succeeded**, and returns every
+   frame that validates (up to three frames from one capture, plus
+   a possible luminance delivery), each going through the normal
+   validation and dedup (§6.4) independently — dedup absorbs any
+   frame delivered twice, once via the luminance attempt and once
+   via its plane. Only for a **non-chromatic** capture does the
+   luminance attempt alone decide, with the pipeline's usual early
+   exit. A capture is chromatic when the mean absolute inter-plane
+   difference — (|R−G| + |G−B| + |R−B|)/3 averaged over the
+   capture's pixels — exceeds `CHROMA_PLANE_THRESHOLD` (10 on a
+   0–255 scale): a monochrome symbol photographs with
+   near-identical planes, so the test is what keeps mono symbols
+   from costing three extra plane attempts per capture. A
+   multi-frame Grid result counts as **one** showing-attempt for
+   §6.2's attempt budget and stop rules: the budget is spent per
+   capture taken to the pipeline, not per frame the Grid stage
+   returns.
 4. **zxing-wasm** (§3), restricted to formats `[QRCode, Aztec]`.
 
 ```
@@ -243,7 +266,7 @@ CapturedFrame ─▶ prefilter (§6.2) ─▶ last-successful decoder ─▶ CRC
 ```
 
 `DecodePipeline` (`decoder/decoder.ts`) owns the chain and the stats
-counters of §6.4. Which decoders *exist* is an availability question,
+counters of §6.5. Which decoders *exist* is an availability question,
 separate from this per-frame order: if the zxing-wasm module fails to
 load, the chain degrades to whatever remains (BarcodeDetector and/or
 Grid) and the state notes the reduced decoder set; if no decoder can
@@ -318,45 +341,123 @@ on mount.
 
 ### 6.1 Sampling
 
-The loop is driven by `requestAnimationFrame` on the controller, with
-two gates before any decode work:
+The loop is driven by `requestAnimationFrame` on the controller.
+Sampling is driven by the camera's own frames — up to **30 captures
+per second** — with two gates before any decode work:
 
-- **New-frame gate**: decode only when `video.currentTime` differs
+- **New-frame gate**: sample only when `video.currentTime` differs
   from the last sampled value (a genuinely new camera frame) and
   `video.readyState ≥ 2`.
-- **Rate gate**: at most **15 fps** sampling (≥ 66 ms between
-  captures). Sender profiles top out at 12 fps, so 15 fps sampling
-  guarantees at least one capture per displayed frame with margin,
-  without burning CPU on duplicates of the same showing.
+- **Rate gate**: at most 30 fps sampling (≥ 33 ms between captures).
+  Sender profiles top out at 12 fps, so a 30 fps camera photographs
+  each showing two to three times; §6.2 turns those repeated
+  sightings into multiple decode attempts per showing instead of
+  discarding them.
 
 Capture draws the video to an offscreen canvas at native stream
 resolution, capped at 1920 px on the long edge (beyond that, decode
-cost grows faster than accuracy). The full frame is decoded — **no
-crop**: the old fixed `qrbox` is gone; the sender may be anywhere in
-view, at any reasonable angle, and ZXing's detector handles location.
+cost grows faster than accuracy). By default the full frame is
+decoded — **no fixed crop**: the old fixed `qrbox` is gone; the
+sender may be anywhere in view, at any reasonable angle, and ZXing's
+detector handles location. Once a symbol has been localized,
+attempts crop to a region of interest instead (§6.3).
 
-### 6.2 Frame-change prefilter
+Attempts run one at a time: a new attempt starts only after the
+previous one finishes. An implementation MAY run up to two attempts
+concurrently (W = 2) on devices whose single-attempt latency
+approaches the showing's dwell time (83 ms at Fast); the per-showing
+bookkeeping of §6.2 is unaffected. W = 2 is an option for slow
+devices, not a requirement.
+
+### 6.2 Frame-change prefilter and per-showing attempts
 
 Most captures are near-identical to the previous one (the sender holds
 each frame for 83–167 ms; the camera produces 30–60 fps). Decoding all
-of them wastes battery and CPU. `prefilter.ts` therefore computes, per
-capture, a cheap signature on a **downscaled luminance thumbnail**
-(48×27, grayscale, drawn from the same video element):
+of them wastes battery and CPU — but attempting each showing only
+*once* wastes the channel's best error-correction resource: a second
+capture of the same showing — not an independent photograph (it
+shares the showing's blur, angle, and lighting; 00 §7.3), but
+differing in noise and micro-jitter — often decodes when the first
+did not. Measured
+decode costs make the extra attempts affordable — QR ≈ 16 ms and
+Grid ≈ 16 ms per attempt at 1080p, essentially independent of symbol
+density. The prefilter (`prefilter.ts`) therefore manages **attempts
+per showing**, not just change detection. It computes, per capture, a
+cheap signature on a **downscaled luminance thumbnail** (48×27,
+grayscale, drawn from the same video element): per-cell luminance
+plus the mean; distance between signatures is the mean absolute
+difference.
 
-- signature = per-cell luminance of the thumbnail + its mean;
-- distance = mean absolute difference vs. the previous signature;
-- if distance < ε (a conservative threshold, tuned so a one-module
-  change in the code region cannot pass unnoticed — the code fills a
-  large part of the thumbnail, so any frame change moves many cells),
-  the capture is **skipped**: no decoder runs.
+Bookkeeping rules (normative for the loop):
+
+- The signature store records the last **actually attempted**
+  capture. A capture that is not attempted — because an attempt is
+  already in flight, or because it is judged a repeat (below) — MUST
+  NOT update the store. Otherwise a showing that appears while a
+  long decode is running would be marked consumed without ever being
+  attempted.
+- A capture whose distance from the last attempted capture's
+  signature is < ε is a **repeat**: it is skipped, no decoder runs.
+  **ε = 3**, the mean absolute per-cell luminance difference between
+  signatures (luminance on a 0–255 scale, over the 48×27 thumbnail).
+  This is the implementation's `CHANGE_EPSILON` in `prefilter.ts`:
+  static-scene sensor noise moves the mean by ≲ 1, while any sender
+  frame change moves it by tens (the code fills a large part of the
+  thumbnail, so a frame change moves many cells) — 3 is
+  conservative, and can only ever cost a wasted decode, never a
+  missed frame.
+- A capture that is not a repeat is a candidate attempt. It MUST be
+  attempted if it is the first capture of a new **showing** — a group
+  of captures whose signatures stay within ε_show of the showing's
+  first attempted signature, where **ε_show = 12** in the same units
+  (4·ε): re-photographs of one showing (different blur, noise, and
+  micro-angle) differ by single digits, a different code by tens,
+  so 12 separates the two regimes with margin on both sides. A later
+  capture of the *same* showing SHOULD be attempted when the previous
+  attempt on that showing failed and the capture differs materially
+  from the attempted one (distance ≥ ε from the last attempted
+  signature — a different photograph, not a re-read of the same one).
+- **Attempt budget: at most 3 attempts per showing.** Attempts for a
+  showing stop as soon as any attempt yields a valid frame, and a
+  capture that starts a new showing resets the budget.
 
 The prefilter never *accepts* anything; it only declines work. Its
-failure mode is decoding a frame it could have skipped (wasted ms),
+failure mode is decoding a capture it could have skipped (wasted ms),
 never missing a new frame — a changed sender frame changes the
-thumbnail massively. ε and the thumbnail size are constants in
-`prefilter.ts`, covered by a unit test with synthetic thumbnails.
+thumbnail massively. ε (= 3, `CHANGE_EPSILON`), ε_show (= 12), the
+budget, and the thumbnail size are constants in `prefilter.ts`,
+covered by unit tests with synthetic thumbnails, including the
+skipped-decode bookkeeping case above.
 
-### 6.3 Dedup
+### 6.3 Region of interest
+
+Full-frame decoding is the default because the symbol's location is
+unknown at first. After the first successful decode localizes a
+symbol — every decoder in §4.3 reports, or can be made to report,
+the symbol's bounding box (ZXing from its result's position points,
+Grid from its lock geometry) — subsequent attempts SHOULD crop the
+capture to that bounding box expanded by a **10 % margin** on each
+side before the decoders run. Cropping cuts per-attempt cost roughly
+in proportion to the discarded area and removes background texture
+that can false-lock a detector.
+
+ROI discipline:
+
+- The ROI is a hint, not a commitment: an attempt that fails on the
+  cropped image is retried on the **full frame** before the capture
+  is given up (the retry counts against the §6.2 attempt budget).
+- The ROI is **reset** to the full frame after 3 consecutive
+  **attempted** captures with no successful decode (captures the
+  prefilter skipped do not count — the counter advances only when
+  the pipeline actually ran on the capture), or when the prefilter
+  detects gross motion — signature distance **> 2·ε_show = 24**
+  across the whole thumbnail (the sender device moved).
+- Decoders that accept an ROI use it via the `wantsRoi` capability
+  flag (§8); decoders that do not are simply handed the cropped
+  capture as their input image. Cropping happens in the controller,
+  before the pipeline, so no decoder cooperation is required.
+
+### 6.4 Dedup
 
 Validated frames are deduplicated by the engine on the key
 `(sessionId, type, blockIndex, frameIndex)` (META: `(sessionId, meta)`).
@@ -366,7 +467,7 @@ any state change. Dedup happens **after** CRC validation (a corrupted
 re-read of a frame we lack must not mark the slot filled; a corrupted
 re-read of a frame we hold is just a CRC failure stat).
 
-### 6.4 Stats
+### 6.5 Stats
 
 `DecodeStats` in the snapshot, updated ~2×/s: sampling fps, decode
 attempts/s, **hit rate** (frames yielding a validated payload /
@@ -405,15 +506,23 @@ interface BlockState {
 
 DATA and PARITY frames are held in **separate maps**: per 01 §4.2–4.3
 they are different frame types with independent index spaces (DATA
-`0..K−1`, PARITY `0..M−1`), so a single map keyed by bare frame index
+`0..K−1`, PARITY `0..255−K`), so a single map keyed by bare frame index
 would make DATA frame *i* and PARITY frame *i* collide and overwrite
-each other. A block's *held count* is `data.size + parity.size` —
-distinct **real** frames only; the last block's virtual chunks are
-never stored (§7.3).
+each other. PARITY indices are not bounded by META's M: from cycle 2
+the sender emits extended parity with indices continuing past M
+(01 §§7, 8.2), and the `parity` map accepts them. The per-block slot
+space is therefore K DATA + (256 − K) PARITY = 256 slots in total;
+actual storage stays far below that bound because the decode
+trigger (§7.3) fires as soon
+as `K_b` distinct frames are held, and a decoded block's parity
+payloads are freed. A block's *held count* is
+`data.size + parity.size` — distinct **real** frames only; the last
+block's virtual chunks are never stored (§7.3).
 
 One session is *active*. Frames for a different session ID go through
-§7.5. Memory is bounded by the 64 MiB file cap (`02 §2.3`) plus one
-block's parity overhead in flight; the held payloads are the file
+§7.5. Memory is bounded by the 64 MiB file cap (`02 §2.3`) plus the
+parity payloads held for incomplete blocks (per block, bounded by
+the slot space above and the §7.3 decode trigger); the held payloads are the file
 bytes themselves, not copies of copies — the assembled file is built
 by concatenating block data at completion, transiently doubling peak
 memory to ≤ 2× file size + ε, acceptable at the cap.
@@ -434,7 +543,7 @@ beyond the size cap.
 A receiver can start mid-cycle and collect data frames before any META
 showing. Those frames are self-describing enough to file (session,
 block, frame index, payload are all in the frame header), so the
-engine **buffers them in `pending`**, keyed by the §6.3 dedup key,
+engine **buffers them in `pending`**, keyed by the §6.4 dedup key,
 instead of dropping them. The buffering model is exactly 01 §8.2's:
 buffers are kept **per session ID** (01 speaks of a session buffer per
 session; `pending` here is that buffer's pre-META part):
@@ -598,16 +707,24 @@ decoder layer:
   BarcodeDetector fast path, before zxing-wasm. There is no receiver
   carrier setting (04 §4.3.1): every registered decoder is attempted
   on every frame, in that order.
+- The Grid decoder doubles as the `grid-color` decoder (06 §3.6):
+  in the pipeline's Grid stage, a chromatic capture is split into
+  its R, G, and B planes (§4.3 step 3) and the same decoder is
+  called once per plane, each call receiving that plane as a
+  luminance buffer. Colour support is a property of the Grid stage,
+  not a separate module or registry entry, and no colour code enters
+  the decoder itself.
 - **Everything else is carrier-independent and unchanged**: the camera
   ladder and track controls (§5), sampling and the frame-change
   prefilter (§6.1–6.2 — the prefilter operates on luminance, not on
-  symbol structure), CRC validation, dedup (§6.3), session handling,
+  symbol structure), CRC validation, dedup (§6.4), session handling,
   RS reassembly, verification, and UI (§7, §9). A custom carrier
   that needs a different capture treatment (e.g. a region of interest
   or a minimum resolution) declares it through optional decoder
   capability flags (`wantsRoi?`, `minLongEdgePx?`) on the
   `CarrierDecoder` interface; the controller honours flags, it does
-  not branch on decoder IDs.
+  not branch on decoder IDs. (The ROI mechanism the `wantsRoi?` flag
+  plugs into is §6.3.)
 
 The same holds in mirror image on the sender side (`02 §5.2`): a
 custom carrier adds a `CarrierEncoder`, and the engine, schedule, and
@@ -636,7 +753,7 @@ State summary shown at all times: camera state; session phase
 error); file name and size once META is known (before META: "Receiving
 frames — waiting for transfer information…"); progress bar in blocks;
 frames still needed; ETA; missing-block summary (§7.6); diagnostics
-line (§6.4), collapsed by default.
+line (§6.5), collapsed by default.
 
 The old app's "✓ QR Code Read!" flash is replaced by a subtle,
 persistent last-frame indicator in the diagnostics line (time since
@@ -674,5 +791,6 @@ individual frames are never errors (they are the loop's normal case).
   SHA-256-verified download (§7).
 - Component-held session state — replaced by the App-held engine
   (§7.7).
-- Fixed 350×350 `qrbox` and 3 fps scan loop — replaced by full-frame
-  15 fps sampling with prefilter (§6).
+- Fixed 350×350 `qrbox` and 3 fps scan loop — replaced by camera-rate
+  sampling (up to 30 fps) with per-showing attempts, prefilter, and
+  ROI cropping (§6).

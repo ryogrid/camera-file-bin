@@ -21,7 +21,7 @@
 export type { CapturedFrame, CarrierDecoder } from '../decoder/decoder';
 
 /** Identifiers of the carriers the v1 build can ship. */
-export type CarrierId = 'qr' | 'aztec' | 'grid';
+export type CarrierId = 'qr' | 'aztec' | 'grid' | 'grid-color';
 
 /**
  * Per-profile robustness, mapped per carrier (`02` §5.1):
@@ -80,8 +80,16 @@ export interface CarrierRenderable {
 }
 
 export interface CarrierEncoder {
-  readonly id: string; // 'qr' | 'aztec' | 'grid' | …
+  readonly id: string; // 'qr' | 'aztec' | 'grid' | 'grid-color' | …
   readonly displayName: string;
+  /**
+   * How many protocol frames one displayed tile carries: 1 for the
+   * monochrome carriers, 3 for grid-color (`06` §3.6). This
+   * capability is the ONLY carrier property the schedule and the
+   * sender engine read (`02` §5.1): it decides how many schedule
+   * entries one showing consumes.
+   */
+  readonly framesPerShowing: 1 | 3;
   /**
    * Encode one protocol frame. Rejects with `CarrierCapacityError`
    * if `bytes` cannot be represented at the requested robustness.
@@ -92,6 +100,17 @@ export interface CarrierEncoder {
    */
   encode(
     bytes: Uint8Array,
+    opts: CarrierEncodeOptions,
+  ): Promise<CarrierRenderable>;
+  /**
+   * Present iff `framesPerShowing > 1`: encode ONE tile from exactly
+   * `framesPerShowing` frames, in channel order (R, G, B for 3).
+   * The engine hands over the next `framesPerShowing` non-META
+   * schedule entries (peeked, not consumed, across a META
+   * interruption, `02` §4.1); META frames are never passed here.
+   */
+  encodeTile?(
+    frames: Uint8Array[],
     opts: CarrierEncodeOptions,
   ): Promise<CarrierRenderable>;
 }
@@ -197,6 +216,15 @@ export interface CarrierInfo {
   /** Experimental carriers are labelled as such in the UI. */
   experimental: boolean;
   isDefault: boolean;
+  /**
+   * Frames carried by one displayed tile (mirrors the encoder's
+   * capability, `02` §5.1). Registry metadata because the sender
+   * engine's clock arithmetic needs it synchronously, before the
+   * encoder module has loaded; the encoder's own declaration is
+   * authoritative at encode time and the two are pinned equal by
+   * the carrier tests.
+   */
+  framesPerShowing: 1 | 3;
 }
 
 export const DEFAULT_CARRIER_ID: CarrierId = 'qr';
@@ -210,6 +238,7 @@ export const CARRIER_INFOS: readonly CarrierInfo[] = [
     effect: 'most compatible',
     experimental: false,
     isDefault: true,
+    framesPerShowing: 1,
   },
   {
     id: 'aztec',
@@ -218,6 +247,7 @@ export const CARRIER_INFOS: readonly CarrierInfo[] = [
     effect: 'no margins, central finder',
     experimental: false,
     isDefault: false,
+    framesPerShowing: 1,
   },
   {
     id: 'grid',
@@ -226,8 +256,28 @@ export const CARRIER_INFOS: readonly CarrierInfo[] = [
     effect: 'fastest, experimental',
     experimental: true,
     isDefault: false,
+    framesPerShowing: 1,
+  },
+  {
+    id: 'grid-color',
+    label: 'Grid Color — up to 3× in good light',
+    displayName: 'Grid Color',
+    effect: 'up to 3× in good light',
+    experimental: true,
+    isDefault: false,
+    framesPerShowing: 3,
   },
 ];
+
+/**
+ * The `framesPerShowing` capability of a carrier ID, from the
+ * registry metadata: 3 for grid-color, 1 for every other (or
+ * unknown) carrier. The sender engine groups schedule entries by
+ * this number (`02` §4.1).
+ */
+export function framesPerShowingOf(id: string): 1 | 3 {
+  return CARRIER_INFOS.find((info) => info.id === id)?.framesPerShowing ?? 1;
+}
 
 /**
  * The shipped carrier list under the name `05-implementation-plan.md`
@@ -286,6 +336,28 @@ async function loadGridCarrierEncoder(): Promise<CarrierEncoder | null> {
 }
 
 /**
+ * The Grid Color encoder (`06` §3.6) rides on the same grid codec as
+ * mono Grid, so it is gated by the same feature flag and the same
+ * load-or-drop-out rule: if its module fails to load, Grid Color is
+ * simply not registered.
+ */
+async function loadGridColorCarrierEncoder(): Promise<CarrierEncoder | null> {
+  if (!GRID_CARRIER_FEATURE_ENABLED) return null;
+  try {
+    const mod = (await import('./gridColorCarrier')) as unknown as Record<
+      string,
+      unknown
+    >;
+    return (
+      asCarrierEncoder(mod.gridColorCarrierEncoder, 'grid-color') ??
+      asCarrierEncoder(mod.default, 'grid-color')
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Instantiate the encoder for a carrier, or `null` when the carrier
  * is not available in this build (only possible for Grid). Standard
  * carriers are dynamic imports so their code — notably the Aztec
@@ -305,6 +377,8 @@ export async function createCarrierEncoder(
     }
     case 'grid':
       return loadGridCarrierEncoder();
+    case 'grid-color':
+      return loadGridColorCarrierEncoder();
   }
 }
 
@@ -312,7 +386,8 @@ let availableCarriersPromise: Promise<CarrierInfo[]> | null = null;
 
 /**
  * The carriers the UI may offer: the shipped set minus any whose
- * module fails to load (in practice only Grid can drop out).
+ * module fails to load (in practice only Grid / Grid Color can drop
+ * out).
  */
 export function listAvailableCarriers(): Promise<CarrierInfo[]> {
   availableCarriersPromise ??= (async () => {
@@ -320,6 +395,8 @@ export function listAvailableCarriers(): Promise<CarrierInfo[]> {
     for (const info of CARRIER_INFOS) {
       if (info.id === 'grid') {
         if ((await loadGridCarrierEncoder()) !== null) infos.push(info);
+      } else if (info.id === 'grid-color') {
+        if ((await loadGridColorCarrierEncoder()) !== null) infos.push(info);
       } else {
         infos.push(info);
       }

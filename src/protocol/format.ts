@@ -242,6 +242,12 @@ export function segmentFile(fileSize: number, payloadSize: number, k: number): S
  * (§8.2): block and index ranges and the exact payload length of §5.3.
  * Returns null when the frame is acceptable, else a reason string.
  * META, STATUS, and reserved frames are not checked here.
+ *
+ * PARITY indices are **not** bounded by META's M (amended §8.2): M
+ * describes cycle 1 only, and from cycle 2 the sender emits extended
+ * parity with indices continuing past M (§7). A PARITY frame is
+ * valid iff blockIndex < B, its payload is exactly P bytes, and
+ * parityIndex ≤ 255 − K — the full Cauchy index space of §6.2.
  */
 export function checkFrameAgainstMeta(meta: MetaInfo, frame: Frame): string | null {
   if (frame.type === FrameType.Data) {
@@ -254,7 +260,7 @@ export function checkFrameAgainstMeta(meta: MetaInfo, frame: Frame): string | nu
   }
   if (frame.type === FrameType.Parity) {
     if (frame.blockIndex >= meta.blockCount) return 'block index out of range'
-    if (frame.parityIndex >= meta.m) return 'parity index out of range'
+    if (frame.parityIndex > 255 - meta.k) return 'parity index out of range'
     if (frame.payload.length !== meta.chunkPayloadSize) {
       return 'parity payload length mismatch'
     }

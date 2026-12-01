@@ -185,13 +185,30 @@ describe('DATA and PARITY frames', () => {
     const badLength = mustFrame(encodeData(SESSION, 0, 12, new Uint8Array(800)))
     const badBlock = mustFrame(encodeData(SESSION, 1, 0, new Uint8Array(800)))
     const goodParity = mustFrame(encodeParity(SESSION, 0, 7, new Uint8Array(800)))
-    const badParity = mustFrame(encodeParity(SESSION, 0, 8, new Uint8Array(800)))
     expect(checkFrameAgainstMeta(meta, good)).toBeNull()
     expect(checkFrameAgainstMeta(meta, goodLast)).toBeNull()
     expect(checkFrameAgainstMeta(meta, badLength)).toMatch(/length/)
     expect(checkFrameAgainstMeta(meta, badBlock)).toMatch(/block/)
     expect(checkFrameAgainstMeta(meta, goodParity)).toBeNull()
+  })
+
+  it('checkFrameAgainstMeta bounds PARITY by 255 − K, not by M (amended §8.2)', () => {
+    const meta = makeMeta() // K = 32, M = 8 → index space 0..223
+    // Index == M is extended parity (cycles ≥ 2), not an error.
+    const extended = mustFrame(encodeParity(SESSION, 0, 8, new Uint8Array(800)))
+    expect(checkFrameAgainstMeta(meta, extended)).toBeNull()
+    // The top of the Cauchy index space is valid.
+    const maxIndex = mustFrame(encodeParity(SESSION, 0, 255 - 32, new Uint8Array(800)))
+    expect(checkFrameAgainstMeta(meta, maxIndex)).toBeNull()
+    // One past it is out of range.
+    const badParity = mustFrame(encodeParity(SESSION, 0, 256 - 32, new Uint8Array(800)))
     expect(checkFrameAgainstMeta(meta, badParity)).toMatch(/parity/)
+    // The bound follows K, not the profile: K = 16 → space 0..239.
+    const meta16 = makeMeta({ k: PROFILES.reliable.k, m: PROFILES.reliable.m })
+    const at239 = mustFrame(encodeParity(SESSION, 0, 239, new Uint8Array(800)))
+    const at240 = mustFrame(encodeParity(SESSION, 0, 240, new Uint8Array(800)))
+    expect(checkFrameAgainstMeta(meta16, at239)).toBeNull()
+    expect(checkFrameAgainstMeta(meta16, at240)).toMatch(/parity/)
   })
 })
 

@@ -22,6 +22,14 @@ export interface CapturedFrame {
   timestamp: number; // performance.now() at capture
 }
 
+/** Axis-aligned bounding box of a decoded symbol, in capture pixels. */
+export interface SymbolBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface CarrierDecoder {
   readonly id: string; // 'zxing' | 'barcode-detector' | 'grid-v1' | …
   /** Load WASM etc.; idempotent. Rejects if the decoder cannot run at all. */
@@ -32,7 +40,24 @@ export interface CarrierDecoder {
    * throw for "no symbol present" — that is the normal case.
    */
   decode(frame: CapturedFrame): Promise<Uint8Array | null>;
+  /**
+   * Optional multi-frame variant of `decode` for the one stage the
+   * pipeline allows to return several frames from a single capture
+   * (`03` §4.3 step 3: the Grid stage's chromatic mode returns up to
+   * three plane frames, plus a possible luminance delivery). When a
+   * decoder implements this, the pipeline prefers it over `decode`.
+   * Returned payloads are unvalidated candidates, like `decode`'s.
+   */
+  decodeMulti?(frame: CapturedFrame): Promise<Uint8Array[]>;
   dispose(): void;
+  /**
+   * Bounds of the symbol this decoder most recently decoded, in the
+   * pixel space of the frame it was decoded from, when the
+   * decoder's results carry a location (`03` §6.3). Decoders whose
+   * results carry none simply do not implement this, and the ROI
+   * stays unset for their path.
+   */
+  lastSymbolBounds?(): SymbolBounds | null;
   /**
    * Optional capability flags for custom carriers (`03` §8): the
    * camera controller honours flags, it never branches on decoder
@@ -159,6 +184,22 @@ export class DecodePipeline implements CarrierDecoder {
     return this.lastSuccessful?.id ?? null;
   }
 
+  /** True when any decoder in the live chain accepts an ROI (`03` §8). */
+  get wantsRoi(): boolean {
+    return this.chain.some((decoder) => decoder.wantsRoi);
+  }
+
+  /**
+   * Bounds of the most recently decoded symbol, delegated to the
+   * decoder that produced it (`03` §6.3); null when that decoder
+   * reports no location. Bounds are in the pixel space of the frame
+   * the symbol was decoded from (a cropped frame's bounds are
+   * relative to the crop — the controller translates).
+   */
+  lastSymbolBounds(): SymbolBounds | null {
+    return this.lastSuccessful?.lastSymbolBounds?.() ?? null;
+  }
+
   getStats(): DecodePipelineStats {
     return {
       ...this.stats,
@@ -169,6 +210,20 @@ export class DecodePipeline implements CarrierDecoder {
   }
 
   async decode(frame: CapturedFrame): Promise<Uint8Array | null> {
+    const results = await this.decodeAll(frame);
+    return results.length > 0 ? results[0] : null;
+  }
+
+  /**
+   * Run the chain over one capture and return **every** validated
+   * frame it yields. Normally that is at most one — the chain exits
+   * early on the first stage that validates — but the Grid stage's
+   * chromatic mode (`03` §4.3 step 3) may return up to three plane
+   * frames (plus a possible luminance delivery) from one capture.
+   * However many frames come back, the call counts as **one**
+   * showing-attempt in the stats and for §6.2's attempt budget.
+   */
+  async decodeAll(frame: CapturedFrame): Promise<Uint8Array[]> {
     await this.init();
     const sticky =
       this.lastSuccessful && this.chain.includes(this.lastSuccessful)
@@ -185,28 +240,39 @@ export class DecodePipeline implements CarrierDecoder {
         hits: 0,
       });
       per.attempts++;
-      let candidate: Uint8Array | null;
+      let candidates: Uint8Array[];
       try {
-        candidate = await decoder.decode(frame);
+        candidates = decoder.decodeMulti
+          ? await decoder.decodeMulti(frame)
+          : [await decoder.decode(frame)].filter(
+              (c): c is Uint8Array => c !== null,
+            );
       } catch {
         // A throwing decoder is a miss, not a fatal error: the
         // remaining decoders still get the frame.
-        candidate = null;
+        candidates = [];
       }
-      if (!candidate) continue;
-      this.stats.candidatesReturned++;
-      if (this.validate(candidate)) {
-        per.hits++;
-        this.stats.validatedFrames++;
+      const validated: Uint8Array[] = [];
+      for (const candidate of candidates) {
+        this.stats.candidatesReturned++;
+        if (this.validate(candidate)) {
+          validated.push(candidate);
+        } else {
+          // Candidate failed validation (e.g. the BarcodeDetector
+          // string path mangled a binary payload): it is dropped,
+          // and a single-result stage falls through to the next
+          // decoder with the SAME captured frame (`03` §4.2).
+          this.stats.crcFailures++;
+        }
+      }
+      if (validated.length > 0) {
+        per.hits += validated.length;
+        this.stats.validatedFrames += validated.length;
         this.lastSuccessful = decoder;
-        return candidate;
+        return validated;
       }
-      // Candidate failed validation (e.g. the BarcodeDetector string
-      // path mangled a binary payload): fall through to the next
-      // decoder with the SAME captured frame (`03` §4.2).
-      this.stats.crcFailures++;
     }
-    return null;
+    return [];
   }
 
   dispose(): void {

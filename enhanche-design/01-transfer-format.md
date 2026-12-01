@@ -74,6 +74,14 @@ The contract between the layers is:
 4. **No services assumed.** The protocol assumes nothing else from the
    carrier: no ordering, no acknowledgement, no session multiplexing, no
    retransmission. The channel is one-way and lossy by design.
+5. **Multiplexing exception.** A carrier MAY composite several
+   channel-symbols into one displayed tile (the Grid Color carrier of
+   `06-carrier-evaluation.md` §3.6 is the v1 instance). In that case
+   the one-frame-per-symbol contract of item 1 applies **per
+   channel-symbol**: each channel-symbol transports exactly one frame,
+   exactly or not at all, and one decoder observation of the tile may
+   yield one frame per channel. Every other contract item applies to
+   each channel-symbol independently.
 
 ### 2.2 What is carrier-specific
 
@@ -169,7 +177,7 @@ Body layout (offsets are from the start of the body, i.e. frame byte 7):
 | 0 | 8 | File size | uint64 LE. Total size of the file in bytes. |
 | 8 | 2 | Chunk payload size | uint16 LE. Payload bytes per DATA frame (`P`). MUST be ≥ 1. |
 | 10 | 1 | K | uint8. DATA frames per block. 1 ≤ K ≤ 32. |
-| 11 | 1 | M | uint8. PARITY frames per block. 0 ≤ M ≤ 32. |
+| 11 | 1 | M | uint8. PARITY frames per block in cycle 1. 0 ≤ M ≤ 32. From cycle 2 the sender emits additional (extended) parity frames whose indices continue past M (§4.3, §7); M does not bound them. |
 | 12 | 4 | Block count | uint32 LE. Number of blocks (`B`). MUST equal the value derived in §5. |
 | 16 | 32 | File SHA-256 | SHA-256 of the entire file, raw 32 bytes. |
 | 48 | 1 | File name length | uint8 (`N`). |
@@ -220,12 +228,19 @@ MUST match the expected length of §5.3 once META is known.
 | Offset | Size | Field | Notes |
 |-------:|-----:|-------|-------|
 | 0 | 4 | Block index | uint32 LE, 0-based. MUST be < B. |
-| 4 | 2 | Parity index | uint16 LE, 0 ≤ j < M. |
+| 4 | 2 | Parity index | uint16 LE. Cycle 1 uses 0 ≤ j < M; from cycle 2 the sender emits extended parity with j continuing upward from M (§7). Any j with K + j ≤ 255 is valid. |
 | 6 | — | Payload | Reed–Solomon parity over the block's chunks (§6). |
 
 Total PARITY frame length = **17 + P** bytes: the parity payload is
 always exactly `P` (the chunk payload size from META) bytes long, in
 every block including the last (§5.3, §6.2).
+
+Parity indices are per block: each block's index sequence starts at 0
+in cycle 1 and continues across cycles (§7). A block has at most
+256 − K parity frames in total (indices 0 … 255 − K), because the
+coefficient rule of §6.2 requires K + j ≤ 255. META's M (§4.1)
+describes cycle 1 only; it is not a bound on the parity indices a
+receiver accepts (§8.2).
 
 ### 4.4 STATUS (type 4) — optional back-channel
 
@@ -278,10 +293,11 @@ Block `b` contains global chunks `[b·K, min((b+1)·K, C))`. Blocks
 `0..B−2` contain exactly K chunks. The last block contains
 `K' = C − (B−1)·K` chunks, with `1 ≤ K' ≤ K`.
 
-Each block is erasure-coded independently (§6): K DATA frames and M
-PARITY frames. The sender transmits DATA frames only for chunks that
-exist; the missing chunk positions of the last block are *virtual chunks*
-(§5.3).
+Each block is erasure-coded independently (§6). In the first
+transmission cycle the sender shows K DATA frames and M PARITY frames
+per block; from the second cycle on it shows fresh PARITY frames only
+(§7). The sender transmits DATA frames only for chunks that exist; the
+missing chunk positions of the last block are *virtual chunks* (§5.3).
 
 ### 5.3 Payload lengths, zero padding, and virtual chunks
 
@@ -342,12 +358,14 @@ Addition in GF(2^8) is bitwise XOR.
 
 Fix a block with parameters K, M and coding length P. Let
 `d_0, …, d_{K−1}` be the block's data chunks after §5.3 (true chunks
-zero-padded to P; virtual chunks all-zero). The block has K + M frames:
+zero-padded to P; virtual chunks all-zero). In cycle 1 the block has
+K + M frames; later cycles add further PARITY frames (§7):
 
 - DATA frame `i` (0 ≤ i < K) carries `d_i` — except that the file's last
   chunk is transmitted unpadded (§5.3); the padding is a coding-side
   convention only.
-- PARITY frame `j` (0 ≤ j < M) carries `p_j`, defined byte-wise: for
+- PARITY frame `j` (0 ≤ j < M in cycle 1; any j ≤ 255 − K for extended
+  parity) carries `p_j`, defined byte-wise: for
   every byte position `t` in `0..P−1`,
 
 ```
@@ -358,19 +376,31 @@ x_j = the field element whose integer representation is K + j
 ```
 
 That is, the parity coefficients form a **Cauchy matrix**. The two
-index sets are `y_i ∈ {0, …, K−1}` and `x_j ∈ {K, …, K+M−1}` (integers
-interpreted as GF(2^8) elements; since K + M ≤ 64 all are valid
-elements). The sets are disjoint — every `y_i < K ≤` every `x_j` — and
-the elements within each set are pairwise distinct, so
-`x_j ⊕ y_i ≠ 0` for all `i, j` and every inverse above exists
-(computed via the §6.1 tables: `a⁻¹ = exp[255 − log[a]]`). The
-coefficients depend only on `(K, M)`, which are constant for a whole
-session (they are carried in META), so an implementation computes the
-K·M coefficients once per session and reuses them for every block.
+index sets are `y_i ∈ {0, …, K−1}` and `x_j = K + j` (integers
+interpreted as GF(2^8) elements). The rule is defined for every `j`
+with `K + j ≤ 255`, i.e. `j ≤ 255 − K`; cycle 1 uses `j < M` and later
+cycles use the extended indices (§7). The sets are disjoint — every
+`y_i < K ≤` every `x_j` — and the elements within each set are
+pairwise distinct, so `x_j ⊕ y_i ≠ 0` for all `i, j` and every inverse
+above exists (computed via the §6.1 tables:
+`a⁻¹ = exp[255 − log[a]]`). Nothing in this argument depends on how
+many parity rows are generated: the MDS property below needs only the
+pairwise distinctness of the `x_j`, of the `y_i`, and `x_j ≠ y_i`,
+which the index ranges guarantee for all `j ≤ 255 − K`. The bound
+is exact: the field has 256 elements, K of them are used by the
+`y_i`, and the remaining 256 − K are exactly the available `x_j`
+values — `j ≤ 255 − K` exhausts the field, and no further distinct
+Cauchy row exists. The coefficients depend only on `K`, which is
+constant for a whole session
+(it is carried in META), so an implementation computes the
+coefficients for a given `j` once per session and reuses them for
+every block.
 
-The full generator matrix of a block is the (K+M)×K matrix **G** whose
-first K rows are the identity rows `e_0, …, e_{K−1}` (DATA frames are the
-systematic part) and whose last M rows are the Cauchy rows
+The full generator matrix of a block is the (K+J)×K matrix **G**,
+where J is the number of parity frames generated for the block (at
+most 256 − K), whose first K rows are the identity rows
+`e_0, …, e_{K−1}` (DATA frames are the systematic part) and whose
+remaining rows are the Cauchy rows
 `c_j = (coef[j][0], …, coef[j][K−1])` (PARITY frames). Encoding is
 `c = G · d` applied independently at every byte position.
 
@@ -424,23 +454,29 @@ CRC-32.
 
 Per block, with coding length P:
 
-- Encoding: `M · K · P` field multiplications (worst case
-  32 · 32 · 1200 ≈ 1.2 · 10^6; Balanced profile: 8 · 32 · 800 ≈ 2 · 10^5),
-  plus the Cauchy coefficients of §6.2: `K · M ≤ 1,024` field inverses
-  computed **once per session** (the coefficients depend only on
-  `(K, M)`), negligible next to even one block's encoding.
+- Encoding: `M · K · P` field multiplications for a block's cycle-1
+  parity (worst case 32 · 32 · 1200 ≈ 1.2 · 10^6; Balanced profile:
+  8 · 32 · 800 ≈ 2 · 10^5). Each extended parity frame (§7) costs a
+  further `K · P` multiply-adds (≤ 32 · 1200 ≈ 3.8 · 10^4), plus the
+  Cauchy coefficients of §6.2: `K` field inverses per parity index
+  `j`, computed **once per session** for each `j` used (the
+  coefficients depend only on `K`), negligible next to even one
+  block's encoding.
 - Decoding: Gaussian elimination costs O(K^3) field operations —
   at most 32^3 ≈ 3.3 · 10^4, independent of P — plus applying the
   solution at O(K · P) per missing chunk, at most
   32 · 32 · 1200 ≈ 1.2 · 10^6 multiply-adds if every chunk is missing.
 
-The K ≤ 32 cap keeps the cubic term trivial for JavaScript or WASM,
-bounds per-block receiver bookkeeping to K + M ≤ 64 frame slots, and
-bounds the latency granularity of the transfer: a block completes as
-soon as any K of its frames have been captured, so smaller blocks finish
-earlier and more evenly. Larger K would grow decode cost cubically,
-delay every block's completion, and buy nothing: loss recovery is
-already governed by the parity ratio, not by block size.
+The K ≤ 32 cap keeps the cubic term trivial for JavaScript or WASM
+and bounds the latency granularity of the transfer: a block completes
+as soon as any K of its frames have been captured, so smaller blocks
+finish earlier and more evenly. (Per-block receiver bookkeeping is
+bounded separately, by the slot cap of §8.2.) Larger K would grow
+decode cost cubically, delay every block's completion, and buy
+nothing: loss recovery is already governed by the parity ratio, not
+by block size. The M ≤ 32 bound applies to META — to cycle 1; the
+extended parity of §7 needs no larger M because its indices are
+implied by position in the cycle stream, not carried in META.
 
 ---
 
@@ -450,37 +486,99 @@ The channel is one-way. The sender therefore repeats a fixed cycle until
 the user stops it; there is no sender-side notion of completion (the
 optional STATUS extension of §4.4 aside).
 
-Within one cycle, frames MUST be displayed in this order:
+### Cycle 1
+
+Within the first cycle, frames MUST be displayed in this default
+order:
 
 1. One META frame (start of cycle).
 2. For each block `b = 0, 1, …, B−1`, in order:
    - the block's DATA frames in frame-index order (for the last block,
      only the K′ real chunks), then
-   - the block's PARITY frames in parity-index order.
+   - the block's PARITY frames in parity-index order (j = 0 … M−1).
+
+Within a block, the sender MAY permute the block's frame order
+independently in each cycle; the order above is the default order
+from which the permutation is drawn. Block order is not permuted,
+and the META interleaving below is unaffected. Receivers are
+order-agnostic (§8.1) and need no change to accept permuted cycles.
+(The permutation is insurance against position-correlated loss — a
+fixed glare spot hiding the same schedule positions every cycle can
+otherwise starve the same frames indefinitely; with a dead window
+wider than M, fixed order never completes at all.)
+
+### Cycles 2 and later: extended parity
+
+From the second cycle on, the sender displays **no DATA frames**.
+For each block `b = 0, 1, …, B−1`, in order, it displays
+`K_b + M` fresh PARITY frames — the same number of showings the
+block had in cycle 1 (`K_b` is K, or K′ for the last block) — with
+the block's parity indices continuing from where cycle 1 stopped:
+`j = M, M+1, …`, advancing modulo the block's index space (defined
+below). Each such frame is new coding output over the same
+chunks (§6.2), so any K distinct frames of a block — DATA, cycle-1
+parity, and extended parity in any mix — reconstruct it, whenever
+they were captured (§6.3). A receiver that is a few frames short of
+several blocks therefore gains from every showing it captures in
+later cycles, instead of re-photographing frames it already holds.
+
+Parity indices are bounded by §6.2's coefficient rule: `j ≤ 255 − K`.
+A block's **index space** is the `256 − K` indices `0 … 255 − K`.
+The extended-parity advance is defined **modulo the index space**,
+per block: a block's next index runs `M, M+1, …, 255 − K`, then
+wraps to `0` and continues upward. The wrap happens wherever the
+running index reaches the end of the space — including **inside** a
+cycle's `K_b + M` batch, when the indices remaining in the space
+run out mid-batch — so every batch still contains exactly
+`K_b + M` frames and the cycle length `S` is unchanged by wrapping.
+No index past `255 − K` is ever generated. Wrapping is routine, not
+an exhaustion failure: the whole space is cycled in (index-space
+size ÷ per-cycle consumption) cycles — a one-block Balanced
+transfer (space 224 indices, consumption `K_b + M` = 40 per cycle)
+wraps in about 6 cycles. A wrapped index regenerates the
+byte-identical frame for that index (the coefficients depend only
+on `j`, §6.2), so receivers treat post-wrap frames under
+already-held indices as ordinary duplicates (§8.2), and frames
+under not-yet-held indices as the fresh parity they are.
+
+Within a block, extended parity is displayed by increasing j; the
+sender MAY permute a cycle's extended-parity order within the block
+as in cycle 1.
+
+### META interleaving (all cycles)
 
 Additionally, META MUST be interleaved as follows: whenever at least
 **2 seconds of display time** have elapsed since a META frame was last
 shown, the next frame displayed MUST be a META frame, after which the
-cycle continues where it left off. (Rule 1 is the special case at cycle
-start.) A receiver joining mid-cycle therefore sees a META within at
-most 2 seconds plus one frame time.
+cycle continues where it left off. (The cycle-start META is the
+special case of this rule.) A receiver joining mid-cycle therefore
+sees a META within at most 2 seconds plus one frame time.
 
 Each frame is displayed for the frame interval of the active profile
-(§9): `1000 / fps` milliseconds. For an empty file (B = 0) the cycle is
-just the META frame, repeated.
+(§9): `1000 / fps` milliseconds. For an empty file (B = 0) every cycle
+is just the META frame, repeated.
 
 Pseudocode:
 
 ```
 session = random32()
 meta = META(file, profile)            # fixes P, K, M for the session
+nextJ[b] = M for all b                # next extended parity index,
+                                      # per block, modulo 256 − K
+cycle = 1
 loop until user stops:
     show(meta); lastMeta = now()
     for b in 0 .. B-1:
-        for each frame f in data[b] ++ parity[b]:
-            if now() - lastMeta >= 2000 ms:
+        frames = (cycle == 1)
+            ? data[b] ++ parity[b][0 .. M-1]
+            : fresh parity at indices (nextJ[b] + t) mod (256 − K)
+              for t = 0 .. K_b + M - 1,   # wraps inside the batch
+              nextJ[b] = (nextJ[b] + K_b + M) mod (256 − K)
+        for each frame f in frames:   # within-block order may be
+            if now() - lastMeta >= 2000 ms:   # permuted per cycle
                 show(meta); lastMeta = now()
             show(f)                   # for 1000/fps ms
+    cycle += 1
 ```
 
 ---
@@ -509,9 +607,15 @@ META (if any) and a set of captured frames keyed by
   still wins. (Two different valid-CRC payloads under one key indicate
   a session collision or a sender bug; §8.4 still protects the output.)
 - When META arrives, buffered frames are validated against it: frames
-  with blockIndex ≥ B, DATA index ≥ K, PARITY index ≥ M, or a payload
-  length different from §5.3 MUST be dropped. The same checks apply to
-  frames captured after META.
+  with blockIndex ≥ B, DATA index ≥ K, PARITY index > 255 − K, or a
+  payload length different from §5.3 MUST be dropped. The same checks
+  apply to frames captured after META. (PARITY indices are **not**
+  bounded by M: M describes cycle 1 only, and extended parity from
+  later cycles (§7) carries indices up to 255 − K.)
+- Per-block storage is capped at 256 slots in total: K DATA slots
+  plus (256 − K) PARITY slots — the full index space of §4.3. The
+  cap is a bound on distinct indices, not an eviction policy: a frame whose slot is
+  already filled is a duplicate under the rule above.
 - A session buffer for a session that is never adopted (§8.3) MUST be
   bounded; a receiver MAY discard the oldest unadopted session buffer
   when a third session ID appears.
@@ -672,6 +776,9 @@ M = 8):
 - Frames per cycle: 1 META + 13 DATA + 8 PARITY = 22 frames
   (plus META interleaves under the 2-second rule: a cycle lasts
   22 / 8 fps ≈ 2.75 s, so one extra META appears mid-cycle).
+- Cycle 2 displays no DATA: the block gets 13 + 8 = 21 fresh PARITY
+  frames (j = 8 … 28), so a receiver still missing, say, 3 chunks
+  after cycle 1 needs any 3 of those 21 showings.
 - The receiver needs any 13 distinct real frames of the block
   (e.g. 10 DATA + 3 PARITY) to reconstruct, then verifies SHA-256 over
   the 10,000 reassembled bytes.
@@ -699,3 +806,10 @@ M = 8):
   integrity fields to negotiate with; senders and receivers are updated
   together, and a version-1 receiver simply never validates a JSON text
   as a frame (it fails the magic and CRC checks).
+- **Extended parity vs. the original §8.2 bound.** A receiver that
+  validates PARITY indices against M drops every extended-parity frame
+  (§7) as an erasure and can complete only from frames captured during
+  cycle 1. It is never misled — dropped frames are erasures, not bad
+  data — but it loses the later cycles' benefit. Senders and receivers
+  are updated together (the stance taken throughout this section), so
+  no negotiation is provided for this either.

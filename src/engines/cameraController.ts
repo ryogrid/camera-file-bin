@@ -6,19 +6,22 @@
  * switches. The view lends it a `<video>` element via `attach()`; if
  * none is attached the controller uses its own offscreen element.
  *
- * Pipeline: getUserMedia constraint ladder (§5.1) → rAF sampling with
- * a new-frame gate and a 15 fps rate gate (§6.1) → frame-change
- * prefilter on a luminance thumbnail (§6.2) → the DecodePipeline of
- * `decoder/decoder.ts` (attempt order is normative in 03 §4.3) →
- * validated candidate bytes handed to the engine's frame intake.
+ * Pipeline: getUserMedia constraint ladder (§5.1) → rAF sampling
+ * driven by the camera's own frames, up to 30 captures/s (§6.1) →
+ * per-showing attempt management by the frame-change prefilter on a
+ * luminance thumbnail (§6.2) → the DecodePipeline of
+ * `decoder/decoder.ts` (attempt order is normative in 03 §4.3),
+ * cropping to the §6.3 region of interest once a symbol has been
+ * localized → validated frames handed to the engine's frame intake.
  */
 
-import { FramePrefilter } from './prefilter'
+import { FramePrefilter, MAX_ATTEMPTS_PER_SHOWING } from './prefilter'
 import {
   createDecodePipeline,
   type CarrierDecoder,
   type CapturedFrame,
   type FrameValidator,
+  type SymbolBounds,
 } from '../decoder/decoder'
 
 export type CameraStatus =
@@ -77,10 +80,97 @@ export interface CameraControllerOptions {
   validate?: FrameValidator
 }
 
-/** At most 15 captures/s: sender profiles top out at 12 fps (03 §6.1). */
-const SAMPLE_INTERVAL_MS = 1000 / 15
+/**
+ * Rate gate of §6.1: at most 30 captures/s. Sender profiles top out
+ * at 12 fps, so a 30 fps camera photographs each showing two to
+ * three times; §6.2 turns those repeated sightings into multiple
+ * decode attempts per showing instead of discarding them.
+ */
+const SAMPLE_INTERVAL_MS = 1000 / 30
 /** Captures are decoded at native resolution, capped at 1920 px long edge. */
 const MAX_LONG_EDGE = 1920
+/** ROI margin: the symbol's bounding box grows by this on each side (§6.3). */
+export const ROI_MARGIN_FRACTION = 0.1
+/** ROI reset: consecutive attempted captures with no successful decode. */
+export const ROI_RESET_AFTER_MISSES = 3
+
+/**
+ * Region-of-interest state (03 §6.3). Full-frame decoding is the
+ * default; once a successful decode localizes a symbol, subsequent
+ * attempts crop to its bounding box plus a 10 % margin. The ROI is
+ * a hint, not a commitment — the controller retries a cropped miss
+ * on the full frame — and it is reset after 3 consecutive
+ * **attempted** captures with no successful decode (captures the
+ * prefilter skipped never advance the counter: only
+ * `noteAttemptedMiss()` does, and the controller calls it once per
+ * attempted capture), or on gross motion.
+ */
+export class RoiTracker {
+  private rect: SymbolBounds | null = null
+  private attemptedMisses = 0
+
+  /** The crop to attempt, margin included and clamped; null = full frame. */
+  current(frameWidth: number, frameHeight: number): SymbolBounds | null {
+    if (!this.rect) return null
+    const mx = this.rect.width * ROI_MARGIN_FRACTION
+    const my = this.rect.height * ROI_MARGIN_FRACTION
+    const x = Math.max(0, Math.floor(this.rect.x - mx))
+    const y = Math.max(0, Math.floor(this.rect.y - my))
+    const right = Math.min(
+      frameWidth,
+      Math.ceil(this.rect.x + this.rect.width + mx),
+    )
+    const bottom = Math.min(
+      frameHeight,
+      Math.ceil(this.rect.y + this.rect.height + my),
+    )
+    if (right - x < 1 || bottom - y < 1) return null
+    return { x, y, width: right - x, height: bottom - y }
+  }
+
+  /**
+   * A capture yielded a valid frame: the miss streak clears, and
+   * decoder-reported bounds (full-frame coordinates) replace the
+   * ROI. Decoders that report no location pass null — the existing
+   * ROI then stands.
+   */
+  noteSuccess(bounds: SymbolBounds | null): void {
+    this.attemptedMisses = 0
+    if (bounds && bounds.width > 0 && bounds.height > 0) {
+      this.rect = { ...bounds }
+    }
+  }
+
+  /**
+   * One attempted capture produced no valid frame. Returns true
+   * when this miss reset the ROI to the full frame.
+   */
+  noteAttemptedMiss(): boolean {
+    if (!this.rect) return false
+    this.attemptedMisses++
+    if (this.attemptedMisses >= ROI_RESET_AFTER_MISSES) {
+      this.rect = null
+      this.attemptedMisses = 0
+      return true
+    }
+    return false
+  }
+
+  /** Gross motion (the sender device moved): back to full frame. */
+  noteGrossMotion(): void {
+    this.rect = null
+    this.attemptedMisses = 0
+  }
+
+  get active(): boolean {
+    return this.rect !== null
+  }
+
+  reset(): void {
+    this.rect = null
+    this.attemptedMisses = 0
+  }
+}
 
 interface TrackCapabilitiesLike {
   torch?: boolean
@@ -120,8 +210,10 @@ export class CameraController {
   private selectedDeviceId: string | null = null
 
   private captureCanvas: HTMLCanvasElement | null = null
+  private cropCanvas: HTMLCanvasElement | null = null
   private thumbCanvas: HTMLCanvasElement | null = null
   private prefilter = new FramePrefilter()
+  private roi = new RoiTracker()
 
   private rafId: number | null = null
   private lastSampleAt = 0
@@ -288,6 +380,7 @@ export class CameraController {
     }
 
     this.prefilter.reset()
+    this.roi.reset()
     this.lastVideoTime = -1
     this.lastSampleAt = 0
     this.status = 'on'
@@ -476,9 +569,11 @@ export class CameraController {
   /**
    * rAF sampling (§6.1–6.2): a capture happens only on a genuinely
    * new camera frame (`video.currentTime` changed, readyState ≥ 2)
-   * and at most every 66 ms. The full frame is captured (no crop —
-   * the old fixed qrbox is gone); the prefilter decides whether any
-   * decoder runs.
+   * and at most every 33 ms (30/s). The prefilter's per-showing
+   * attempt management (§6.2) decides whether any decoder runs. The
+   * full frame is captured (no fixed crop — the old qrbox is gone);
+   * once a symbol has been localized, the attempt crops to the §6.3
+   * ROI, with a full-frame retry on a cropped miss.
    */
   private loop = (): void => {
     if (this.status !== 'on' || this.disposed) return
@@ -499,7 +594,12 @@ export class CameraController {
     const thumbCtx = thumb.getContext('2d', { willReadFrequently: true })
     if (!thumbCtx) return
     const thumbData = thumbCtx.getImageData(0, 0, 48, 27)
-    if (!this.prefilter.shouldDecode(thumbData)) return
+    const decision = this.prefilter.assess(thumbData)
+    if (decision.grossMotion) this.roi.noteGrossMotion()
+    if (!decision.attempt) return
+    // An attempt is already in flight: this capture is NOT consumed
+    // — `assess()` left the signature store untouched, so the same
+    // showing is still attemptable when the decode finishes (§6.2).
     if (this.decoding) return
 
     // Full-frame capture at native resolution, capped at 1920 px.
@@ -523,16 +623,12 @@ export class CameraController {
 
     const pipeline = this.pipeline
     if (!pipeline) return
+    // The capture is now actually attempted: spend one attempt of
+    // the showing's budget and record its signature (§6.2).
+    this.prefilter.noteAttempt()
     this.decoding = true
     this.decodeAttempts++
-    void pipeline
-      .decode(frame)
-      .then((bytes) => {
-        if (bytes && !this.disposed) {
-          this.decodedFrames++
-          this.onFrameBytes(bytes)
-        }
-      })
+    void this.runAttempt(pipeline, frame, canvas)
       .catch(() => {
         // "No symbol present" is the normal case; decoder failures
         // are not per-frame errors (03 §10).
@@ -540,6 +636,121 @@ export class CameraController {
       .finally(() => {
         this.decoding = false
       })
+  }
+
+  /**
+   * One attempted capture: run the pipeline — on the ROI crop when
+   * one is known and the chain wants it, retrying on the full frame
+   * before the capture is given up (§6.3; the retry spends another
+   * attempt of the §6.2 budget, so it runs only while that budget
+   * remains) — then deliver every validated
+   * frame (the Grid stage's chromatic mode can return several from
+   * one capture, §4.3; the call still counts as one attempt).
+   */
+  private async runAttempt(
+    pipeline: CarrierDecoder,
+    full: CapturedFrame,
+    sourceCanvas: HTMLCanvasElement,
+  ): Promise<void> {
+    const roiRect =
+      pipeline.wantsRoi === false
+        ? null
+        : this.roi.current(full.width, full.height)
+    let frames: Uint8Array[] = []
+    let cropAttempted = false
+    let fromCrop = false
+    if (roiRect) {
+      const cropped = this.cropFrame(sourceCanvas, roiRect, full.timestamp)
+      if (cropped) {
+        cropAttempted = true
+        frames = await this.pipelineFrames(pipeline, cropped)
+        fromCrop = frames.length > 0
+      }
+    }
+    if (frames.length === 0) {
+      if (!cropAttempted) {
+        // No ROI applied: the full frame is the attempt itself.
+        frames = await this.pipelineFrames(pipeline, full)
+      } else if (
+        this.prefilter.attemptsInShowing < MAX_ATTEMPTS_PER_SHOWING
+      ) {
+        // The §6.3 full-frame retry after a cropped miss — it
+        // spends another §6.2 attempt, so it runs only while the
+        // showing's budget (§6.2) still has room.
+        this.prefilter.noteRetry()
+        frames = await this.pipelineFrames(pipeline, full)
+      }
+      // Otherwise the showing's §6.2 budget is spent: no retry.
+    }
+
+    if (frames.length === 0) {
+      this.roi.noteAttemptedMiss()
+      return
+    }
+    this.prefilter.noteSuccess()
+    // ROI bookkeeping: bounds the pipeline reports are in the pixel
+    // space of the frame it decoded — translate crop-relative
+    // bounds back to full-frame coordinates.
+    let bounds = this.pipelineBounds(pipeline)
+    if (bounds && fromCrop && roiRect) {
+      bounds = {
+        x: bounds.x + roiRect.x,
+        y: bounds.y + roiRect.y,
+        width: bounds.width,
+        height: bounds.height,
+      }
+    }
+    this.roi.noteSuccess(bounds)
+    if (this.disposed) return
+    this.decodedFrames += frames.length
+    for (const bytes of frames) this.onFrameBytes(bytes)
+  }
+
+  /** All validated frames a pipeline run yields (0..n, §4.3). */
+  private async pipelineFrames(
+    pipeline: CarrierDecoder,
+    frame: CapturedFrame,
+  ): Promise<Uint8Array[]> {
+    const multi = (
+      pipeline as { decodeAll?: (f: CapturedFrame) => Promise<Uint8Array[]> }
+    ).decodeAll
+    if (multi) return multi.call(pipeline, frame)
+    const single = await pipeline.decode(frame)
+    return single ? [single] : []
+  }
+
+  /** Bounds reported by the pipeline's last successful decoder, if any. */
+  private pipelineBounds(pipeline: CarrierDecoder): SymbolBounds | null {
+    return pipeline.lastSymbolBounds?.() ?? null
+  }
+
+  /** Crop a region out of the captured canvas into its own frame. */
+  private cropFrame(
+    source: HTMLCanvasElement,
+    rect: SymbolBounds,
+    timestamp: number,
+  ): CapturedFrame | null {
+    if (!this.cropCanvas) {
+      this.cropCanvas = document.createElement('canvas')
+    }
+    const canvas = this.cropCanvas
+    canvas.width = rect.width
+    canvas.height = rect.height
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })
+    if (!ctx) return null
+    ctx.drawImage(
+      source,
+      rect.x,
+      rect.y,
+      rect.width,
+      rect.height,
+      0,
+      0,
+      rect.width,
+      rect.height,
+    )
+    const data = ctx.getImageData(0, 0, rect.width, rect.height)
+    return { data, width: rect.width, height: rect.height, timestamp }
   }
 
   private drawToCanvas(

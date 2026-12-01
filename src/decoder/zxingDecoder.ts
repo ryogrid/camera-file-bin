@@ -23,7 +23,11 @@ import {
   type ZXingModuleOverrides,
 } from 'zxing-wasm/reader';
 import zxingReaderWasmUrl from 'zxing-wasm/reader/zxing_reader.wasm?url';
-import type { CapturedFrame, CarrierDecoder } from './decoder';
+import type {
+  CapturedFrame,
+  CarrierDecoder,
+  SymbolBounds,
+} from './decoder';
 
 export interface ZxingDecoderOptions {
   /**
@@ -39,7 +43,15 @@ export interface ZxingDecoderOptions {
 export class ZxingDecoder implements CarrierDecoder {
   readonly id = 'zxing';
 
+  /**
+   * ZXing accepts (and benefits from) the §6.3 region of interest:
+   * the controller crops attempts to the last known symbol location
+   * when any decoder in the chain raises this flag.
+   */
+  readonly wantsRoi = true;
+
   private initPromise: Promise<void> | null = null;
+  private bounds: SymbolBounds | null = null;
 
   constructor(private readonly options: ZxingDecoderOptions = {}) {}
 
@@ -65,7 +77,26 @@ export class ZxingDecoder implements CarrierDecoder {
       maxNumberOfSymbols: 1,
     });
     const first = results.find((result: ReadResult) => result.isValid);
-    return first ? first.bytes : null;
+    if (!first) return null;
+    // The result's position points localize the symbol for the
+    // §6.3 ROI: keep their bounding box for the controller.
+    const { topLeft, topRight, bottomLeft, bottomRight } = first.position;
+    const xs = [topLeft.x, topRight.x, bottomLeft.x, bottomRight.x];
+    const ys = [topLeft.y, topRight.y, bottomLeft.y, bottomRight.y];
+    const minX = Math.min(...xs);
+    const minY = Math.min(...ys);
+    this.bounds = {
+      x: minX,
+      y: minY,
+      width: Math.max(...xs) - minX,
+      height: Math.max(...ys) - minY,
+    };
+    return first.bytes;
+  }
+
+  /** Bounds of the most recently decoded symbol (`03` §6.3). */
+  lastSymbolBounds(): SymbolBounds | null {
+    return this.bounds;
   }
 
   dispose(): void {

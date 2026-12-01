@@ -35,6 +35,7 @@ let nextSync = 0;
 export const gridCarrierEncoder: CarrierEncoder = {
   id: 'grid',
   displayName: 'Grid — fastest, experimental',
+  framesPerShowing: 1,
 
   async encode(
     bytes: Uint8Array,

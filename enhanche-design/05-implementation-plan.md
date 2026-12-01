@@ -34,6 +34,8 @@ src/
     qrCarrier.ts                QR via `qrcode` + zxing-wasm formats
     aztecCarrier.ts             Aztec via zxing-wasm writer (06 §3.2); zxing decode
     gridCarrier.ts              custom grid code via Rust WASM (06 §4.1: ships in v1)
+    gridColorCarrier.ts         Grid Color: RGB channel multiplexing of
+                                grid symbols (06 §3.6), framesPerShowing = 3
   engines/                      framework-free state machines
     senderEngine.ts             file → frame schedule → display clock
     receiverEngine.ts           frame intake → blocks → file + hash check
@@ -41,6 +43,9 @@ src/
     decoder.ts                  Decoder interface + factory + fallback chain
     zxingDecoder.ts             zxing-wasm reader (primary)
     barcodeDetectorDecoder.ts   native BarcodeDetector (fallback)
+    gridDecoder.ts              Grid decode stage (Rust WASM); on chromatic
+                                captures, R/G/B plane split + per-plane
+                                decode (06 §3.6, 03 §4.3 step 3)
   components/
     App.tsx                     shell, engine ownership, mode switch
     Sender.tsx                  sender panel (view over SenderEngine)
@@ -69,12 +74,14 @@ by selectors.
 |---|---|---|
 | `src/protocol/crc32.ts` | CRC-32 (IEEE 802.3 polynomial, reflected, table-driven) over byte arrays. | `crc32(data: Uint8Array): number` |
 | `src/protocol/format.ts` | The wire format of `01`: frame header layout, META/DATA/PARITY encode/decode, per-frame CRC append/verify, and the profile table (payload bytes, K, M, fps per profile) as the single source of truth shared by engines and UI. | `encodeMeta(meta): Uint8Array`, `encodeData(...)`, `encodeParity(...)`, `decodeFrame(bytes): Frame \| FrameError`, `PROFILES: Record<ProfileId, Profile>`, types `Frame`, `MetaInfo`, `ProfileId` |
-| `src/protocol/rs.ts` | GF(256) arithmetic (primitive polynomial and generator fixed by `01`) and systematic RS erasure coding over byte payloads: split a block into K data shards, generate M parity shards, reconstruct from any K of K+M. Pure, synchronous, no allocation surprises (caller-provided buffers where hot). | `rsEncodeBlock(data: Uint8Array[], k, m): Uint8Array[]` (parity), `rsReconstruct(shards: (Uint8Array \| null)[], k, m): Uint8Array[] \| null` |
+| `src/protocol/rs.ts` | GF(256) arithmetic (primitive polynomial and generator fixed by `01`) and systematic Cauchy RS erasure coding over byte payloads: split a block into K data shards, generate parity shards at arbitrary indices j (cycle 1 uses j < M; extended parity uses any j ≤ 255−K, `01` §§6.2, 7), reconstruct from any K distinct frames. Pure, synchronous, no allocation surprises (caller-provided buffers where hot). | `rsEncodeBlock(data: Uint8Array[], k, m): Uint8Array[]` (cycle-1 parity, j < M), `rsParityForIndex(data: Uint8Array[], k, j): Uint8Array` (the single parity shard for an arbitrary index j, including j ≥ M), `rsReconstruct(shards: (Uint8Array \| null)[], k, m): Uint8Array[] \| null` |
 | `src/protocol/sha256.ts` | Whole-file SHA-256, two forms (per `02` §2.2): the sender hashes a streamed file, which WebCrypto cannot do — `crypto.subtle.digest` is one-shot with no incremental API, and a "streaming façade" over it could only buffer the entire input, silently breaking `02`'s memory bound — so sender-side hashing is a compact **pure-TS incremental** implementation. Receiver-side verification of the assembled file uses WebCrypto one-shot digest (`03` §7.4). | `class Sha256Stream { update(chunk: Uint8Array): void; digestHex(): string }` (pure TS, synchronous), `sha256Hex(data: Uint8Array): Promise<string>` (WebCrypto one-shot) |
 | `src/carrier/carrier.ts` | The carrier abstraction both engines depend on. A carrier turns a frame payload into a drawable module matrix (sender side) and names the decoder configuration that reads it back (receiver side). Also the registry the UI's Code-type setting lists. | `interface Carrier { id: CarrierId; label: string; effect: string; marginModules: number; maxPayloadBytes(profile): number; render(payload: Uint8Array): ModuleMatrix; decoderHint: DecoderHint }`, `CARRIERS: Carrier[]`, `type ModuleMatrix = { size: number; modules: Uint8Array }` |
 | `src/carrier/qrCarrier.ts` | QR carrier: renders with the `qrcode` package in byte mode at the EC level fixed by `01`; decode hint = zxing `QRCode` format (plus BarcodeDetector `qr_code`). | default export `qrCarrier: Carrier` |
 | `src/carrier/aztecCarrier.ts` | Aztec carrier: renders with the encoder `06` §3.2 verified — **zxing-wasm's writer** (`writeBarcode`, `Uint8Array` input, `eccPercent` 23 passed explicitly); decode hint = zxing `Aztec` format. No separate encoder package is added. | default export `aztecCarrier: Carrier` |
 | `src/carrier/gridCarrier.ts` | Custom grid carrier (**`06` §4.1 selects it for v1**, experimental, registry-flagged): thin TS wrapper over the Rust WASM module — renders its matrix, hands camera frames to its decoder entry point (`src/decoder/gridDecoder.ts`). Loads its `.wasm` from the app's own `dist` assets, lazily, on first use. | default export `gridCarrier: Carrier` (+ internal `loadGridWasm(): Promise<GridWasm>`) |
+| `src/carrier/gridColorCarrier.ts` | Grid Color carrier (**`06` §3.6**, experimental, registry-flagged): composites three grid symbols into one RGB tile — one protocol frame per channel, in R, G, B order — grouped from the non-META schedule sequence per `02` §4.1; `framesPerShowing = 3`. Reliable/Balanced grid sizes (N = 72/88) only; rejects longer frames with `CarrierCapacityError`. Reuses the grid codec and WASM assets of `gridCarrier.ts`. | default export `gridColorCarrier: Carrier` |
+| `src/decoder/gridDecoder.ts` | The Grid stage of the `03` §4.3 pipeline (step 3): attempts the capture's luminance; on a **chromatic** capture (inter-plane test, `03` §4.3) it splits the capture into R, G, B planes and runs the Rust WASM decoder on each plane regardless of the luminance outcome, returning every validated frame (a multi-frame result counts as one showing-attempt). | Grid decoder stage implementing the `03` §4.3 step-3 contract over the shared `loadGridWasm()` module |
 | `src/engines/senderEngine.ts` | Owns a loaded file end-to-end: reads it, hashes it, plans blocks/frames per profile + carrier capacity, runs the timestamp-based display clock (start/pause/resume/stop), holds the wake lock, and emits state snapshots (status, cycle, frame index, measured fps). Framework-free; rendering is the view's job — the engine emits the current frame payload and the view asks the carrier to draw it. | `class SenderEngine { loadFile(f: File): Promise<void>; setProfile(p); setCarrier(c); start(); pause(); resume(); stop(); removeFile(); getState(): SenderState; subscribe(fn): () => void; currentFrame(): { payload: Uint8Array; kind } \| null }` |
 | `src/engines/receiverEngine.ts` | Owns the camera stream and decode loop (through `decoder/`), frame intake (session tracking, CRC filtering, dedup), per-block RS accumulation and reconstruction, whole-file assembly, SHA-256 verification, the event ring buffer, progress/ETA computation, and the session-switch prompt state. Exposes the reconstructed file for explicit save; never auto-downloads. | `class ReceiverEngine { startCamera(): Promise<void>; stopCamera(); setTorch(on): Promise<void>; acceptFrame(bytes: Uint8Array): void` (also used by tests) `; confirmSessionSwitch(accept: boolean); saveFile(): void; reset(); getState(): ReceiverState; subscribe(fn): () => void }` |
 | `src/decoder/decoder.ts` | Decoder interface and the decode pipeline. The per-frame attempt order is **normative in `03` §4.3** (stickiness → BarcodeDetector fast path → Grid → zxing-wasm `[QRCode, Aztec]`) and is implemented, not restated, here. Separately, decoder *availability*: if the zxing-wasm WASM fails to load, the chain degrades to the remaining decoders (BarcodeDetector and/or Grid) and the UI notes the reduced set; if no decoder can run, surface the decoder error state from `04` §5.6. | `interface Decoder { start(video: HTMLVideoElement, onFrame: (bytes: Uint8Array, carrier: CarrierId) => void): Promise<void>; stop(): void; readonly activeName: string }`, `createDecoder(hints: DecoderHint[]): Promise<Decoder>` |
@@ -191,8 +198,8 @@ usable; steps are ordered so the riskiest, most self-contained code
 
 ### Step 5 — Custom grid carrier (committed v1 work) + documentation
 
-- `06` §4.1 is a decision, not a menu: **three carriers ship in v1,
-  Grid included** (experimental, registry-flagged). Create
+- `06` §4.1 is a decision, not a menu: **four carriers ship in v1,
+  Grid and Grid Color included** (experimental, registry-flagged). Create
   `carrier/gridCarrier.ts`, `decoder/gridDecoder.ts`, and the grid
   WASM build pipeline (§6, R1), register Grid in `CARRIERS`
   (registry-only change — engines and views do not change), and re-run
@@ -234,7 +241,10 @@ usable; steps are ordered so the riskiest, most self-contained code
 | CRC-32 | Known vectors (`"123456789"` → `0xCBF43926`), empty input, all-zeros, bit-flip changes the value. |
 | Frame format | Round-trip encode→decode for META / DATA / PARITY at boundary payload sizes (0, 1, profile max); header field fidelity (session id, block/frame indices, K, M); decode rejects: truncated frame, bad magic, bad version, CRC mismatch (each returns a `FrameError`, never throws). |
 | Reed–Solomon | Encode determinism; reconstruct from **every** combination of exactly K of K+M for small (K, M); reconstruct under seeded random erasures at several loss rates; reconstruction with K−1 shards returns `null` (fails cleanly, no garbage bytes, no throw); corrupted (not just missing) shard is treated as an erasure by position, never silently accepted — byte-level integrity comes from the per-frame CRC and final SHA-256, and a test pins that a same-length corrupted payload fails the frame CRC. |
-| Frame schedule | For representative file sizes (1 byte, exactly one block, block boundary ±1, multi-block) and each profile: the sender's schedule contains META at the specified cadence, exactly K DATA + M PARITY per block per cycle, indices in range, and cycle length matches the summary-card figure the UI will show. |
+| Frame schedule | For representative file sizes (1 byte, exactly one block, block boundary ±1, multi-block) and each profile: the sender's schedule contains META at the specified cadence, exactly K DATA + M PARITY per block in cycle 1 and K_b + M fresh PARITY with continuing indices per block in later cycles, indices in range, and cycle length matches the summary-card figure the UI will show. |
+| Shuffle permutation (speed-up C) | For each (cycle, block): the within-block showing order is a **permutation of the default order** — the same multiset of (kind, frame index) entries with no duplicates and no omissions — and the permutation differs across cycles (seeded, so the schedule stays a pure function). |
+| Extended-parity cap and wrap (speed-up B) | Generated parity indices **never exceed 255−K**; when a block's index space runs out mid-batch, the sequence wraps to 0 **within the same batch**, the batch still contains exactly K_b + M frames, and the cycle length S is identical for every cycle, wrap cycles included. A wrapped index regenerates the byte-identical frame. |
+| Prefilter bookkeeping and ROI reset (speed-up A) | A capture skipped because a decode is in flight **does not consume its showing** (the signature store is unchanged, and the showing is attempted when the decode finishes); the ROI reset counter advances only on **attempted** captures — 3 consecutive attempted captures with no successful decode reset the ROI, and prefilter-skipped captures do not advance the counter. |
 | Hash | `sha256Hex` against the standard `"abc"` vector; streamed and one-shot hashing agree on a multi-chunk input. |
 
 ### 5.3 Loopback simulation test
@@ -276,8 +286,10 @@ runs — the grid carrier's WASM build joins the workflow *before*
 Two real devices (desktop/laptop sender, phone receiver; then swapped
 where the phone also sends):
 
-- [ ] Small text file (< 1 block) and a ~1 MB photo, each profile,
-      each shipped carrier.
+- [ ] Small text file (< 1 block) and a ~1 MB photo, for each
+      compatible profile × carrier combination (Grid Color × Fast
+      is excluded — Grid Color is not offered at the Fast size,
+      `06` §3.6).
 - [ ] Bright room, dim room, and screen at 50% brightness.
 - [ ] Distances: 20 cm, 50 cm, 1 m (desktop stage, fullscreen on/off).
 - [ ] Phone at a slight angle (≤ 20°) and with minor hand shake.

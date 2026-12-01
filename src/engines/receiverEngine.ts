@@ -235,6 +235,17 @@ function frameKey(frame: BlockFrame): string {
     : `${frame.blockIndex}:parity:${frame.parityIndex}`
 }
 
+/**
+ * Body validation against META, per amended 01 §8.2 — the protocol
+ * codec's `checkFrameAgainstMeta` owns the whole rule, including
+ * the PARITY bound: indices are valid up to 255 − K, **not** bounded
+ * by M (M describes cycle 1 only; from cycle 2 the sender emits
+ * extended parity continuing past M, 01 §§7, 8.2).
+ */
+function checkAgainstMeta(meta: MetaInfo, frame: BlockFrame): string | null {
+  return checkFrameAgainstMeta(meta, frame)
+}
+
 function freshBlock(): BlockRecord {
   return { data: new Map(), parity: new Map(), decoded: false, chunks: null }
 }
@@ -545,7 +556,7 @@ export class ReceiverEngine {
       return
     }
 
-    if (checkFrameAgainstMeta(session.meta, blockFrame) !== null) {
+    if (checkAgainstMeta(session.meta, blockFrame) !== null) {
       this.invalidFrames++
       return
     }
@@ -756,7 +767,7 @@ export class ReceiverEngine {
       `Receiving ${meta.fileName || 'file'} (${meta.fileSize} bytes, ${meta.blockCount} blocks)`,
     )
     for (const frame of session.pending.values()) {
-      if (checkFrameAgainstMeta(meta, frame) === null) {
+      if (checkAgainstMeta(meta, frame) === null) {
         this.storeValidated(session, frame)
       }
     }
@@ -828,12 +839,15 @@ export class ReceiverEngine {
       for (let i = 0; i < kb; i++) chunks.push(block.data.get(i)!)
     } else {
       const p = meta.chunkPayloadSize
-      const shards: (Uint8Array | null)[] = new Array(meta.k + meta.m).fill(null)
+      // The block's full slot space (01 §8.2): K DATA slots plus
+      // (256 − K) PARITY slots — extended parity indices past M
+      // live at meta.k + j like any other parity frame.
+      const shards: (Uint8Array | null)[] = new Array(256).fill(null)
       for (const [i, payload] of block.data) shards[i] = payload
       // Virtual chunks of the last block: known all-zero rows (§5.3).
       for (let i = kb; i < meta.k; i++) shards[i] = new Uint8Array(p)
       for (const [j, payload] of block.parity) shards[meta.k + j] = payload
-      chunks = rsReconstruct(shards, meta.k, meta.m)
+      chunks = this.reconstruct(shards, meta)
       if (!chunks) return // inconsistent lengths; keep collecting
     }
 
@@ -845,6 +859,31 @@ export class ReceiverEngine {
       void this.verify(session)
     }
     this.emit()
+  }
+
+  /**
+   * RS reconstruction over the block's full slot space (01 §6.2):
+   * the RS layer accepts parity slots up to index 255 − K, so the
+   * call passes the held shards with `m` = one past the largest
+   * parity index actually supplied — a block held together only by
+   * extended parity (indices ≥ M, or ≥ 32) reconstructs directly.
+   */
+  private reconstruct(
+    shards: (Uint8Array | null)[],
+    meta: MetaInfo,
+  ): Uint8Array[] | null {
+    let m = 0
+    for (let slot = shards.length - 1; slot >= meta.k; slot--) {
+      if (shards[slot]) {
+        m = slot - meta.k + 1
+        break
+      }
+    }
+    try {
+      return rsReconstruct(shards.slice(0, meta.k + m), meta.k, m)
+    } catch {
+      return null
+    }
   }
 
   /**

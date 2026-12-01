@@ -44,6 +44,8 @@ src/
     carrier.ts       CarrierEncoder interface + carrier registry
     qrCarrier.ts     QR instance (via `qrcode` package)
     aztecCarrier.ts  Aztec instance (per 06-carrier-evaluation.md)
+    gridCarrier.ts   Grid instance (06 §3.5)
+    gridColorCarrier.ts  Grid Color instance (06 §3.6)
   engines/
     senderEngine.ts  SenderEngine: state machine, intake, schedule, timing
     schedule.ts      cycle construction (pure function, unit-testable)
@@ -150,8 +152,11 @@ are file data, after parity overhead) per profile:
 | Balanced | 800 B   | 8   | 25 %   | ≈ 5.1 KB/s | ≈ 20 s | ≈ 3.5 min |
 | Fast     | 1200 B  | 12  | 12.5 % | ≈ 12.8 KB/s | ≈ 8 s | ≈ 1.4 min |
 
-(One full cycle must additionally be received; a receiver that starts
-mid-cycle needs up to two cycles for the last block.)
+(A receiver needs any K distinct frames per block, from any cycles:
+from cycle 2 on, every showing is fresh parity (01 §7), so a receiver
+that starts mid-transfer — or is still missing chunks after cycle 1 —
+keeps gaining new coding output from every showing it captures,
+rather than needing a specific frame to come around again.)
 
 Consequences, surfaced in the UI at selection time:
 
@@ -175,9 +180,10 @@ Consequences, surfaced in the UI at selection time:
 ### 3.1 Blocking
 
 Per 01: the file is split into blocks of `K·P` bytes; each block is
-encoded independently into `K` data frames and `M` parity frames; any
-`K` distinct frames of a block reconstruct it. `K` and `M` are per-block
-constants from the profile:
+encoded independently into `K` data frames and, in cycle 1, `M` parity
+frames; any `K` distinct frames of a block reconstruct it. Later
+cycles generate further parity frames for the block on demand (§3.2,
+§4.1). `K` and `M` are per-block constants from the profile:
 
 | Profile  | P (payload) | K  | M  | Frames/block | Block data |
 |----------|-------------|----|----|--------------|------------|
@@ -187,9 +193,9 @@ constants from the profile:
 
 Parity ratios are 50 % / 25 % / 12.5 % of K, per 01. For the final
 partial block, `K' = ceil(remaining / P)` (min 1) real chunks exist —
-and M does **not** scale: the parity count is the profile's M for every
-block, the last included (01 §5.2–5.3). The sender transmits the last
-block's `K'` real DATA frames plus all M PARITY frames; chunk positions
+and M does **not** scale: the cycle-1 parity count is the profile's M
+for every block, the last included (01 §5.2–5.3). The sender transmits
+the last block's `K'` real DATA frames plus all M PARITY frames; chunk positions
 `K'..K−1` are virtual all-zero chunks for coding purposes, and the
 receiver needs any `K'` distinct *real* frames of the last block to
 reconstruct it (01 §5.3). The final chunk is zero-padded to `P` bytes
@@ -212,19 +218,27 @@ Instead:
   screen, block *b+1* is encoded (synchronously; see cost below) and
   block *b−1* is evicted once the schedule has passed it within the
   current cycle.
-- On cycle wrap, blocks are re-encoded as the schedule reaches them
-  again. Re-encoding is deterministic (same input bytes → same parity),
-  so a receiver cannot distinguish a re-encoded frame from a cached one.
-- RS encode cost per block: parity generation is `K·M` GF(256)
+- From cycle 2, parity is **streaming**: there is no cycle-1 parity
+  set to re-encode for display, because cycles ≥ 2 show fresh parity
+  only (01 §7). Each extended parity frame is computed when its
+  schedule slot approaches, under the same lookahead discipline: the
+  block's chunk buffer is re-read from the file and the Cauchy row
+  for the next index `j` is evaluated over it. The per-cycle
+  renderable cache of §5.3 therefore applies to cycle 1; extended
+  parity renderables are produced by the encode-ahead path per slot,
+  like any other frame.
+- RS encode cost per block: cycle-1 parity generation is `K·M` GF(256)
   multiply-accumulates per payload byte, i.e. worst case
   `16·8·500 ≈ 64 K` ops (Reliable) to `32·4·1200 ≈ 154 K` ops (Fast)
   per block — well under a millisecond-to-few-ms in JS with a
-  log/exp-table implementation (`protocol/rs.ts`). (The Cauchy
-  coefficients of 01 §6.2 depend only on `(K, M)` and are computed
-  once per session, not per block.) It never blocks a frame slot; if
-  it ever did, the slot discipline of §5.3 degrades to holding the
-  previous frame one extra slot, which the protocol tolerates (frames
-  may repeat; receivers dedup).
+  log/exp-table implementation (`protocol/rs.ts`). An extended parity
+  frame costs `K·P` multiply-adds (≤ 32 · 1200 ≈ 3.8 · 10^4) plus one
+  row of Cauchy coefficients. (The coefficients of 01 §6.2 depend
+  only on `K` and are computed once per session per index used, not
+  per block.) Encoding never blocks a frame slot; if it ever did, the
+  slot discipline of §5.3 degrades to holding the previous frame one
+  extra slot, which the protocol tolerates (frames may repeat;
+  receivers dedup).
 
 Data frames require no computation: a data frame's payload is a slice
 view into the block buffer read from the file.
@@ -250,13 +264,14 @@ view into the block buffer read from the file.
 
 ### 4.1 Cycle construction
 
-One **cycle** is the complete ordered sequence of frame showings after
-which every frame of every block has been displayed once. The receiver
-may start listening at any point, so the cycle repeats indefinitely
-until the user stops it (the channel is one-way; there is no completion
-signal — §7.3).
+One **cycle** is one complete pass over all blocks. Cycle 1 shows
+every frame of every block once; cycles ≥ 2 show, per block, the same
+number of showings as cycle 1, all of them fresh parity (01 §7). The
+receiver may start listening at any point, so cycles repeat
+indefinitely until the user stops it (the channel is one-way; there
+is no completion signal — §7.3).
 
-Within a cycle, frames are ordered:
+Within cycle 1, frames are ordered:
 
 1. **META first.** Every cycle starts with the META frame: a receiver
    that joins mid-transfer learns the file's parameters from the next
@@ -267,8 +282,16 @@ Within a cycle, frames are ordered:
    a clean channel finishes each block before its parity is shown;
    parity then serves only receivers that missed something.
    Interleaving data and parity would delay every block's earliest
-   completion.)
-3. **META interleaved.** Per 01 §7, META is re-shown on a *time* rule,
+   completion.) Within a block, the sender permutes this order
+   independently in each cycle (01 §7): the permutation is drawn per
+   (cycle, block) from a seeded RNG, so the schedule stays a pure
+   function. Block order and the META rule are not permuted. With a
+   fixed order, a position-correlated loss — a glare spot hiding the
+   same schedule positions every cycle — starves the same frames
+   every pass, and a dead window wider than M makes completion
+   impossible; the permutation re-deals which frames sit in the dead
+   window each cycle.
+3. **META interleaved (all cycles).** Per 01 §7, META is re-shown on a *time* rule,
    not only at cycle starts: whenever at least **2 seconds of display
    time** have elapsed since a META frame was last shown, the next
    frame displayed is a META frame. For any non-trivial file a cycle
@@ -287,10 +310,24 @@ Within a cycle, frames are ordered:
    but it is part of the sender's protocol contract and is not
    optional.
 
+Cycles ≥ 2 keep the same shape: per block, `K_b + M` showings of
+fresh parity with indices continuing across cycles, **modulo the
+block's index space** (01 §7): block `b`'s first extended index in
+cycle `c ≥ 2` is `(M + (c−2)·(K_b + M)) mod (256 − K)`. The advance
+wraps inside a batch when the space runs out mid-batch, so every
+cycle keeps exactly `K_b + M` showings per block and the cycle
+length below is the same for every cycle. Indices are ordered by
+increasing index within the block (before the wrap point, then
+from 0), with the same per-cycle within-block permutation applied
+and the same META rule.
+
 Formally, the schedule is a function, not a list. Let `F` be the total
 non-META frames in a cycle (`Σ_b (K_b + M)` over blocks, where `K_b`
 is block `b`'s real chunk count — `K`, or `K′` for the last block),
-and `S` the cycle length in showings. For `F ≥ 1`:
+and `S` the cycle length in showings. The formula is the same for
+every cycle, because each block contributes `K_b + M` showings in
+cycle 1 (DATA + PARITY) and in later cycles (extended PARITY) alike.
+For `F ≥ 1`:
 `S = F + 1 + ⌊(F−1) / metaEvery⌋` — the leading META, plus one
 insertion per *completed* group of `metaEvery` non-META showings. A
 group that completes exactly at the cycle end gets no insertion: the
@@ -302,12 +339,32 @@ cycle boundary. For an empty file `F = 0` and `S = 1` (META only,
 export interface ScheduleEntry { kind: 'meta' | 'data' | 'parity';
                                  block: number; frame: number; }
 export function cycleLength(plan: BlockPlan): number;
-export function entryAt(plan: BlockPlan, index: number): ScheduleEntry;
+export function entryAt(plan: BlockPlan, cycle: number,
+                        index: number): ScheduleEntry;
 ```
 
-`entryAt` maps a showing index to (kind, block, frame) arithmetically:
-subtract META insertions, then walk the block plan (blocks are uniform
-except the last, so this is O(1)).
+`entryAt` maps a (cycle, showing index) pair to (kind, block, frame)
+arithmetically: subtract META insertions, then walk the block plan
+(blocks are uniform except the last, so this is O(1)), resolve the
+within-block position through the cycle's permutation, and — in
+cycles ≥ 2 — translate the position into the block's continuing
+parity index, modulo the block's index space.
+
+**Grouping for multi-frame carriers.** When the selected carrier
+reports `framesPerShowing = 3` (§5.1), the showings above are
+presented as tiles formed from the schedule as follows. Grouping
+runs over the **non-META entries** of the cycle in schedule order,
+three per tile, in the order `entryAt` yields them. META entries
+are never grouped: when the next schedule entry is META, its
+single-symbol tile is shown at its schedule position, and grouping
+resumes with the following non-META entry — the engine hands the
+encoder the next three non-META entries by *peeking* across the
+META entry, so a pending group is never consumed or flushed by a
+META showing. A pass is one cycle; only at cycle end can a group
+be short (1–2 entries), and it is padded by repeating the pass's
+last non-META frame (a duplicate the receiver dedups, 01 §8.2).
+For `framesPerShowing = 1` carriers, each entry is its own tile
+and this paragraph is vacuous.
 
 ### 4.2 Position tracking
 
@@ -337,12 +394,24 @@ export interface CarrierRenderable {
 export interface CarrierEncoder {
   readonly id: string;                       // 'qr' | 'aztec' | …
   readonly displayName: string;
+  // How many protocol frames one displayed tile carries: 1 for the
+  // monochrome carriers, 3 for grid-color (06 §3.6). This capability
+  // is the ONLY carrier property the schedule and engine read (§4.1):
+  // it decides how many schedule entries one showing consumes.
+  readonly framesPerShowing: 1 | 3;
   // Rejects with CarrierCapacityError if `bytes` cannot be represented
   // at the requested robustness. Must be deterministic. Async because
   // the Aztec encoder (zxing-wasm `writeBarcode`, 06 §3.2) returns a
   // Promise; the QR encoder resolves immediately. Encode-ahead (§5.3)
   // absorbs the latency uniformly for all carriers.
   encode(bytes: Uint8Array, opts: CarrierEncodeOptions):
+    Promise<CarrierRenderable>;
+  // Present iff framesPerShowing > 1: encode ONE tile from exactly
+  // framesPerShowing frames, in channel order (R, G, B for 3). The
+  // engine hands over the next framesPerShowing non-META schedule
+  // entries (peeked, not consumed, across a META interruption, §4.1);
+  // META frames are never passed to encodeTile.
+  encodeTile?(frames: Uint8Array[], opts: CarrierEncodeOptions):
     Promise<CarrierRenderable>;
 }
 
@@ -359,8 +428,11 @@ carrier-independent. Robustness maps per carrier: Reliable →
 01's levels Q / M / L. Aztec is the v1 exception: it ignores the
 per-profile levels and uses one flat `eccPercent` for all profiles
 (§5.2, 06 §3.2). The registry (in `carrier/carrier.ts`) lists the
-available carriers; the engine selects one by ID and never branches on
-which it is.
+available carriers; the engine selects one by ID and never branches
+on which it is. The one carrier property the schedule and engine do
+learn is the `framesPerShowing` capability above — a number, not an
+identity: they never learn the carrier's name, and no code path
+branches on which carrier was selected.
 
 ### 5.2 Carrier instances
 
@@ -413,10 +485,27 @@ requirement (it has a central bullseye finder), which the renderable's
 `modules` count reflects; the stage still paints a white surround
 (§5.4) for visual stability.
 
+**Grid and Grid Color.** The custom Grid carrier (06 §3.5) renders a
+bit matrix to the stage canvas at integer module scale. Its colour
+variant (06 §3.6, carrier id `grid-color`) composites three grid
+symbols into one RGB image — one symbol per colour channel — carrying
+three protocol frames per tile, in R, G, B sequence order, grouped
+from the non-META schedule sequence per §4.1. META is never grouped:
+a META showing is a separate single-symbol (monochrome grid) tile,
+shown at its schedule position between grouped tiles. Integer
+module scale is a hard requirement for the colour variant (a
+fractional scale produces
+moiré that collapses decoding; 06 §3.6), so the stage size is chosen
+to land on an integer number of device pixels per cell. Grid Color
+exists only at the grid sizes for 517 B and 817 B frames, so it is
+unavailable with the Fast profile (04 §4.3.1); the encoder rejects
+longer frames with `CarrierCapacityError` like any carrier.
+
 **Custom carriers** (e.g. a purpose-built grid code decoded by bespoke
 WASM) register an encoder in the same registry when they exist; the
-sender engine, schedule, and timing are unchanged. See
-`03-receiver-design.md` §8 for the matching decoder side.
+sender engine, schedule, and timing are unchanged, apart from
+reading the new carrier's `framesPerShowing` capability (§5.1).
+See `03-receiver-design.md` §8 for the matching decoder side.
 
 ### 5.3 Display timing
 
@@ -553,8 +642,8 @@ Rules:
   its payload/fps/parity and a plain-language hint ("slowest, most
   robust" / "default" / "fastest, needs a steady camera").
 - **Carrier selector**: populated from the carrier registry (QR
-  default; Aztec when shipped). Shown only if more than one carrier is
-  registered.
+  default; Aztec, Grid, and Grid Color when shipped). Shown only if
+  more than one carrier is registered.
 - Start / Pause / Resume / Stop / Restart buttons, enabled per state.
 - Present (fullscreen) toggle; wake-lock and brightness hints (§5.5).
 
